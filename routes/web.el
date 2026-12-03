@@ -6,6 +6,7 @@
 (require 'laravel-middleware)
 (require 'laravel-auth)
 (require 'app-handler-welcome)
+(require 'app-handler-auth)
 (require 'app-handler-posts)
 (require 'app-handler-published-posts)
 
@@ -13,8 +14,13 @@
   "Register web routes."
   (laravel-routes :web
     (GET "/" #'app-welcome-show :name 'welcome)
+    (group (:middleware '(laravel-guest-middleware))
+      (POST "/register" #'app-auth-register :name 'register)
+      (POST "/login" #'app-auth-login :name 'login))
     (resources "/posts" 'app-posts :only '(index show))
     (group (:middleware '(laravel-auth-middleware))
+      (GET "/me" #'app-auth-me :name 'auth.me)
+      (POST "/logout" #'app-auth-logout :name 'logout)
       (POST "/posts" #'app-posts-store :name 'posts.store)
       (PUT "/posts/{post}" #'app-posts-update :name 'posts.update)
       (DELETE "/posts/{post}" #'app-posts-destroy :name 'posts.destroy)

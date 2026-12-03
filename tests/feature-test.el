@@ -88,6 +88,42 @@
                  (thread-first (laravel-test-get-json "/posts/99999")
                                (laravel-assert-not-found)))
 
+(laravel-deftest users-can-register-login-and-logout-with-database-sessions ()
+  (setf (laravel-app-session-driver (laravel-app)) 'database)
+  ;; Obtain initial CSRF cookie
+  (laravel-test-get "/")
+  ;; Register new user
+  (thread-first (laravel-test-post-json
+                 "/register"
+                 '(:name "Kenta"
+                   :email "kenta@example.com"
+                   :password "supersecret"
+                   :password_confirmation "supersecret"))
+                (laravel-assert-created)
+                (laravel-assert-json-path "user.email" "kenta@example.com"))
+  ;; Password must never be serialized
+  (let* ((me (laravel-test-get-json "/me"))
+         (parsed (laravel-test-response-json me)))
+    (laravel-assert-ok me)
+    (should (null (plist-get (plist-get parsed :user) :password))))
+  ;; Logout
+  (thread-first (laravel-test-post-json "/logout")
+                (laravel-assert-no-content))
+  (thread-first (laravel-test-get-json "/me")
+                (laravel-assert-unauthorized))
+  ;; Login with wrong password fails 422
+  (thread-first (laravel-test-post-json
+                 "/login"
+                 '(:email "kenta@example.com" :password "wrong-pass"))
+                (laravel-assert-validation-errors 'email))
+  ;; Login with valid password succeeds and persists session in SQLite
+  (thread-first (laravel-test-post-json
+                 "/login"
+                 '(:email "kenta@example.com" :password "supersecret"))
+                (laravel-assert-ok)
+                (laravel-assert-json-path "user.name" "Kenta"))
+  (should (= (laravel-count (laravel-table 'sessions)) 1)))
+
 (laravel-deftest static-files-and-cors-and-rate-limiting ()
   ;; Static file in public/
   (thread-first (laravel-test-get "/robots.txt")

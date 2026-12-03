@@ -24,6 +24,7 @@
 (require 'app-post-events (expand-file-name "events/post_events.el" app-root-dir))
 (require 'app-job-notify-subscribers (expand-file-name "jobs/notify_subscribers.el" app-root-dir))
 (require 'app-handler-welcome (expand-file-name "handlers/welcome.el" app-root-dir))
+(require 'app-handler-auth (expand-file-name "handlers/auth.el" app-root-dir))
 (require 'app-handler-posts (expand-file-name "handlers/posts.el" app-root-dir))
 (require 'app-handler-published-posts (expand-file-name "handlers/published_posts.el" app-root-dir))
 (require 'app-routes-web (expand-file-name "routes/web.el" app-root-dir))

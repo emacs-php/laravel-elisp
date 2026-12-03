@@ -3,6 +3,7 @@
 ;;; Code:
 
 (require 'laravel-db)
+(require 'laravel-middleware)
 
 (defun app-migrations ()
   "Return the ordered list of application migrations."
@@ -18,8 +19,10 @@
           (laravel-bp-timestamp table 'email_verified_at :nullable t)
           (laravel-bp-string table 'password)
           (laravel-bp-remember-token table)
-          (laravel-bp-timestamps table))))
+          (laravel-bp-timestamps table)))
+      (laravel-session-create-table))
     (lambda ()
+      (laravel-schema-drop-if-exists 'sessions)
       (laravel-schema-drop-if-exists 'users)))
 
    (laravel-migration-entry
