@@ -113,7 +113,11 @@
   (table nil)
   (model nil)
   (columns '("*"))
+  (distinct-p nil)
+  (joins nil)
   (wheres nil)
+  (groups nil)
+  (havings nil)
   (orders nil)
   (limit-val nil)
   (offset-val nil)
@@ -131,6 +135,54 @@
   (let ((copy (laravel--copy-qb qb)))
     (setf (laravel-query-builder-columns copy)
           (mapcar #'laravel--quote-ident cols))
+    copy))
+
+(defun laravel-distinct (qb)
+  "Mark query builder QB as SELECT DISTINCT."
+  (let ((copy (laravel--copy-qb qb)))
+    (setf (laravel-query-builder-distinct-p copy) t)
+    copy))
+
+(defun laravel-join (qb table left op-or-right &optional right join-type)
+  "Add JOIN TABLE ON LEFT OP RIGHT to QB (default INNER JOIN)."
+  (let* ((copy (laravel--copy-qb qb))
+         (has-op (not (null right)))
+         (op (if has-op (laravel--normalize-op op-or-right) "="))
+         (rhs (if has-op right op-or-right))
+         (jtype (or join-type "INNER JOIN"))
+         (frag (format "%s %s ON %s %s %s"
+                       jtype
+                       (laravel--quote-ident table)
+                       (laravel--quote-ident left)
+                       op
+                       (laravel--quote-ident rhs))))
+    (setf (laravel-query-builder-joins copy)
+          (append (laravel-query-builder-joins copy) (list frag)))
+    copy))
+
+(defun laravel-left-join (qb table left op-or-right &optional right)
+  "Add LEFT JOIN TABLE ON LEFT OP RIGHT to QB."
+  (if right
+      (laravel-join qb table left op-or-right right "LEFT JOIN")
+    (laravel-join qb table left '= op-or-right "LEFT JOIN")))
+
+(defun laravel-group-by (qb &rest cols)
+  "Add GROUP BY COLS to QB."
+  (let ((copy (laravel--copy-qb qb)))
+    (setf (laravel-query-builder-groups copy)
+          (append (laravel-query-builder-groups copy)
+                  (mapcar #'laravel--quote-ident cols)))
+    copy))
+
+(defun laravel-having (qb col op-or-val &optional val)
+  "Add HAVING clause on COL to QB."
+  (let* ((copy (laravel--copy-qb qb))
+         (has-op (not (null val)))
+         (op (if has-op (laravel--normalize-op op-or-val) "="))
+         (v (if has-op val op-or-val)))
+    (setf (laravel-query-builder-havings copy)
+          (append (laravel-query-builder-havings copy)
+                  (list (list :col (laravel--quote-ident col) :op op :val v))))
     copy))
 
 (defun laravel--normalize-op (op)
@@ -267,19 +319,40 @@ Supports 3-arg (=) and 4-arg `(laravel-where qb col op val)' forms."
         ('only (append wheres (list (list :bool 'AND :type 'not-null :col sd-col))))
         (_ wheres)))))
 
+(defun laravel--compile-havings (havings)
+  "Compile HAVINGS list into `(SQL-FRAGMENT . PARAMS-LIST)'."
+  (if (null havings)
+      (cons "" nil)
+    (let ((parts nil)
+          (params nil))
+      (dolist (h havings)
+        (push (format "%s %s ?" (plist-get h :col) (plist-get h :op)) parts)
+        (push (plist-get h :val) params))
+      (cons (concat " HAVING " (string-join (nreverse parts) " AND "))
+            (nreverse params)))))
+
 (defun laravel--compile-select (qb)
   "Compile QB into `(SQL . PARAMS)'."
   (let* ((cols (string-join (laravel-query-builder-columns qb) ", "))
+         (joins (laravel-query-builder-joins qb))
          (where-pair (laravel--compile-wheres (laravel--effective-wheres qb)))
+         (groups (laravel-query-builder-groups qb))
+         (having-pair (laravel--compile-havings (laravel-query-builder-havings qb)))
          (orders (laravel-query-builder-orders qb))
          (lim (laravel-query-builder-limit-val qb))
          (off (laravel-query-builder-offset-val qb))
-         (sql (concat (format "SELECT %s FROM %s" cols (laravel-query-builder-table qb))
+         (sql (concat (format "SELECT %s%s FROM %s"
+                              (if (laravel-query-builder-distinct-p qb) "DISTINCT " "")
+                              cols
+                              (laravel-query-builder-table qb))
+                      (when joins (concat " " (string-join joins " ")))
                       (car where-pair)
+                      (when groups (concat " GROUP BY " (string-join groups ", ")))
+                      (car having-pair)
                       (when orders (concat " ORDER BY " (string-join orders ", ")))
                       (when lim (format " LIMIT %d" lim))
                       (when off (format " OFFSET %d" off)))))
-    (cons sql (cdr where-pair))))
+    (cons sql (append (cdr where-pair) (cdr having-pair)))))
 
 (defvar laravel-post-query-hook nil
   "Function `(fn qb rows)' called after `laravel-get' to hydrate models/relations.")
@@ -303,12 +376,60 @@ Supports 3-arg (=) and 4-arg `(laravel-where qb col op val)' forms."
 
 (defun laravel-count (qb)
   "Return the number of matching rows for QB."
-  (let* ((where-pair (laravel--compile-wheres (laravel--effective-wheres qb)))
-         (sql (concat (format "SELECT COUNT(*) AS aggregate FROM %s"
-                              (laravel-query-builder-table qb))
+  (or (laravel--run-aggregate qb "COUNT" "*") 0))
+
+(defun laravel--run-aggregate (qb fn-name col)
+  "Run SQL aggregate FN-NAME (`COUNT', `SUM', `AVG', `MIN', `MAX') on COL for QB."
+  (let* ((c (if (equal col "*") "*" (laravel--quote-ident col)))
+         (joins (laravel-query-builder-joins qb))
+         (where-pair (laravel--compile-wheres (laravel--effective-wheres qb)))
+         (sql (concat (format "SELECT %s(%s) AS aggregate FROM %s"
+                              fn-name c (laravel-query-builder-table qb))
+                      (when joins (concat " " (string-join joins " ")))
                       (car where-pair)))
          (row (car (laravel-db-select sql (cdr where-pair)))))
-    (or (plist-get row :aggregate) 0)))
+    (plist-get row :aggregate)))
+
+(defun laravel-sum (qb col)
+  "Return numeric SUM of COL for rows matching QB (0 if empty)."
+  (or (laravel--run-aggregate qb "SUM" col) 0))
+
+(defun laravel-avg (qb col)
+  "Return numeric AVG of COL for rows matching QB, or nil if empty."
+  (laravel--run-aggregate qb "AVG" col))
+
+(defun laravel-min (qb col)
+  "Return MIN value of COL for rows matching QB, or nil."
+  (laravel--run-aggregate qb "MIN" col))
+
+(defun laravel-max (qb col)
+  "Return MAX value of COL for rows matching QB, or nil."
+  (laravel--run-aggregate qb "MAX" col))
+
+(defun laravel-pluck (qb col &optional key-col)
+  "Return a list of COL values from QB (or `(KEY . VAL)' alist with KEY-COL)."
+  (let* ((val-kw (intern (concat ":" (laravel--quote-ident col))))
+         (key-kw (and key-col (intern (concat ":" (laravel--quote-ident key-col)))))
+         (rows (laravel-get qb)))
+    (if key-kw
+        (mapcar (lambda (r) (cons (plist-get r key-kw) (plist-get r val-kw))) rows)
+      (mapcar (lambda (r) (plist-get r val-kw)) rows))))
+
+(defun laravel-chunk (qb size fn)
+  "Process QB rows in batches of SIZE by invoking FN `(fn batch)'.
+Stops early when FN returns `:stop'."
+  (let ((page 1)
+        (keep-going t))
+    (while keep-going
+      (let ((batch (laravel-get (laravel-offset (laravel-limit qb size)
+                                                (* (1- page) size)))))
+        (if (null batch)
+            (setq keep-going nil)
+          (when (eq (funcall fn batch) :stop)
+            (setq keep-going nil))
+          (when (< (length batch) size)
+            (setq keep-going nil))
+          (setq page (1+ page)))))))
 
 (defun laravel-exists-p (qb)
   "Return non-nil if any row matches QB."
@@ -326,6 +447,26 @@ Supports 3-arg (=) and 4-arg `(laravel-where qb col op val)' forms."
           :per_page pp
           :current_page pg
           :last_page last-page)))
+
+(defun laravel-cursor-paginate (qb &optional per-page cursor cursor-col direction)
+  "Cursor-paginate QB by CURSOR-COL (default `id') in DIRECTION (`asc'/`desc').
+Returns plist `(:data ROWS :per_page PP :has_more BOOL :next_cursor VAL)'."
+  (let* ((pp (max 1 (or per-page 15)))
+         (col (or cursor-col 'id))
+         (desc-p (and direction (member (downcase (format "%s" direction)) '("desc" "DESC"))))
+         (op (if desc-p '< '>))
+         (dir (if desc-p 'desc 'asc))
+         (col-kw (intern (concat ":" (laravel--quote-ident col))))
+         (q (if cursor (laravel-where qb col op cursor) qb))
+         (ordered (laravel-order-by q col dir))
+         (fetched (laravel-get (laravel-limit ordered (1+ pp))))
+         (has-more (> (length fetched) pp))
+         (data (if has-more (cl-subseq fetched 0 pp) fetched))
+         (next-cur (and has-more data (plist-get (car (last data)) col-kw))))
+    (list :data data
+          :per_page pp
+          :has_more has-more
+          :next_cursor next-cur)))
 
 (defun laravel-insert (qb values-plist)
   "Insert VALUES-PLIST into QB's table and return the new row ID."
@@ -489,6 +630,52 @@ Supports 3-arg (=) and 4-arg `(laravel-where qb col op val)' forms."
               "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?"
               (list (laravel--quote-ident table))))))
 
+;;; SQLite FTS5 Full-Text Search (Scout-style)
+
+(defun laravel-schema-create-fts (fts-table columns)
+  "Create an SQLite FTS5 virtual table FTS-TABLE indexing COLUMNS."
+  (let ((tbl (laravel--quote-ident fts-table))
+        (cols (mapcar #'laravel--quote-ident columns)))
+    (laravel-db-execute
+     (format "CREATE VIRTUAL TABLE IF NOT EXISTS %s USING fts5(record_id UNINDEXED, %s)"
+             tbl (string-join cols ", ")))))
+
+(defun laravel-fts-upsert (fts-table record-id fields-plist)
+  "Index or update RECORD-ID in FTS-TABLE with FIELDS-PLIST."
+  (let ((tbl (laravel--quote-ident fts-table))
+        (cols (list "record_id"))
+        (vals (list record-id))
+        (cur fields-plist))
+    (while cur
+      (push (laravel--quote-ident (car cur)) cols)
+      (push (format "%s" (or (cadr cur) "")) vals)
+      (setq cur (cddr cur)))
+    (laravel-db-execute (format "DELETE FROM %s WHERE record_id = ?" tbl)
+                        (list record-id))
+    (laravel-db-execute
+     (format "INSERT INTO %s (%s) VALUES (%s)"
+             tbl
+             (string-join (nreverse cols) ", ")
+             (mapconcat (lambda (_) "?") vals ", "))
+     (nreverse vals))))
+
+(defun laravel-fts-delete (fts-table record-id)
+  "Remove RECORD-ID from FTS5 virtual table FTS-TABLE."
+  (laravel-db-execute
+   (format "DELETE FROM %s WHERE record_id = ?" (laravel--quote-ident fts-table))
+   (list record-id)))
+
+(defun laravel-fts-search (fts-table query &optional limit)
+  "Search FTS-TABLE for QUERY ordered by BM25 relevance, returning ID plists."
+  (if (or (null query) (string-empty-p (string-trim query)))
+      nil
+    (let ((tbl (laravel--quote-ident fts-table))
+          (lim (or limit 50)))
+      (laravel-db-select
+       (format "SELECT record_id, bm25(%s) AS score FROM %s WHERE %s MATCH ? ORDER BY bm25(%s) ASC LIMIT %d"
+               tbl tbl tbl tbl lim)
+       (list query)))))
+
 ;;; Migrations
 
 (defun laravel--ensure-migrations-table ()
@@ -575,9 +762,27 @@ Supports 3-arg (=) and 4-arg `(laravel-where qb col op val)' forms."
              (push `(laravel-alter-table ,tbl ,@cols) up-forms))
             (`(,(or 'drop-table 'drop) ,tbl)
              (push `(laravel-schema-drop-if-exists ',tbl) up-forms))
+            (`(create-fts ,tbl . ,cols)
+             (push `(laravel-schema-create-fts ',tbl ',cols) up-forms)
+             (push `(laravel-schema-drop-if-exists ',tbl) down-forms))
             (`(session-table)
              (push '(laravel-session-create-table) up-forms)
              (push '(laravel-schema-drop-if-exists 'sessions) down-forms))
+            (`(personal-access-tokens-table)
+             (push '(laravel-personal-access-tokens-create-table) up-forms)
+             (push '(laravel-schema-drop-if-exists 'personal_access_tokens) down-forms))
+            (`(password-reset-tokens-table)
+             (push '(laravel-password-reset-tokens-create-table) up-forms)
+             (push '(laravel-schema-drop-if-exists 'password_reset_tokens) down-forms))
+            (`(notifications-table)
+             (push '(laravel-notifications-create-table) up-forms)
+             (push '(laravel-schema-drop-if-exists 'notifications) down-forms))
+            (`(jobs-table)
+             (push '(laravel-jobs-create-table) up-forms)
+             (push '(laravel-schema-drop-if-exists 'jobs) down-forms))
+            (`(failed-jobs-table)
+             (push '(laravel-failed-jobs-create-table) up-forms)
+             (push '(laravel-schema-drop-if-exists 'failed_jobs) down-forms))
             (_
              (push op up-forms))))
         `(laravel-migration-entry

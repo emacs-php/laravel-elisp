@@ -159,6 +159,20 @@
          (count (laravel-queue-work limit (laravel-app))))
     (laravel-console-info "Processed %d queued job(s)." count)))
 
+(laravel-defcommand "queue:failed" "List all failed queue jobs" ()
+  (let ((failed (laravel-failed-jobs (laravel-app))))
+    (if (null failed)
+        (laravel-console-info "No failed jobs!")
+      (dolist (f failed)
+        (laravel-console-line "[%s] %s | %s"
+                              (plist-get f :id)
+                              (plist-get f :failed_at)
+                              (plist-get f :exception))))))
+
+(laravel-defcommand "queue:retry" "Retry a failed queue job (ID or `all')" (&optional id)
+  (let ((n (laravel-queue-retry (or id "all") (laravel-app))))
+    (laravel-console-success "Pushed %d failed job(s) back onto the queue." n)))
+
 (laravel-defcommand "schedule:run" "Run the scheduled commands that are due" ()
   (let ((ran (laravel-schedule-run (laravel-app))))
     (if ran

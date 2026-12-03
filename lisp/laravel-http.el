@@ -47,6 +47,8 @@
   (session nil)
   (session-id nil)
   (user nil)
+  (attributes nil)
+  (pending-cookies nil)
   (remote-addr "127.0.0.1"))
 
 (defun laravel-request (&optional req)
@@ -311,6 +313,37 @@ Returns `(TEXT-PLIST . FILES-ALIST)'."
          (pair (assoc name (laravel-request-cookies r))))
     (if pair (cdr pair) default)))
 
+(defun laravel-request-bearer-token (&optional req)
+  "Extract the Bearer token from REQ's `Authorization' header, or nil."
+  (let ((hdr (laravel-request-header "authorization" nil (laravel-request req))))
+    (when (and (stringp hdr)
+               (let ((case-fold-search t))
+                 (string-match "\\`Bearer[ \t]+\\(.+\\)\\'" (string-trim hdr))))
+      (string-trim (match-string 1 (string-trim hdr))))))
+
+(defun laravel-request-attribute (key &optional default req)
+  "Return request-scoped attribute KEY on REQ, or DEFAULT."
+  (let* ((r (laravel-request req))
+         (attrs (laravel-request-attributes r)))
+    (if (plist-member attrs key)
+        (plist-get attrs key)
+      default)))
+
+(defun laravel-request-set-attribute (key val &optional req)
+  "Set request-scoped attribute KEY to VAL on REQ."
+  (let ((r (laravel-request req)))
+    (setf (laravel-request-attributes r)
+          (plist-put (laravel-request-attributes r) key val))
+    val))
+
+(defun laravel-queue-cookie (name value &rest opts)
+  "Queue cookie NAME=VALUE with OPTS to be attached to the outgoing response."
+  (when laravel-current-request
+    (setf (laravel-request-pending-cookies laravel-current-request)
+          (append (laravel-request-pending-cookies laravel-current-request)
+                  (list (append (list name value) opts)))))
+  value)
+
 (defun laravel-request-param (name &optional req)
   "Look up route parameter NAME (symbol or string) in REQ."
   (let* ((r (laravel-request req))
@@ -355,6 +388,41 @@ Returns `(TEXT-PLIST . FILES-ALIST)'."
    :status (or status 200)
    :headers (append '(("Content-Type" . "text/html; charset=utf-8")) headers)
    :body (or html "")))
+
+(defun laravel-format-sse-event (data &optional event id retry)
+  "Format W3C Server-Sent Event frame from DATA, EVENT, ID, and RETRY ms."
+  (let* ((lines nil)
+         (payload (cond
+                   ((null data) "")
+                   ((stringp data) data)
+                   (t (laravel-json-encode data)))))
+    (when id (push (format "id: %s" id) lines))
+    (when event (push (format "event: %s" event) lines))
+    (when retry (push (format "retry: %d" retry) lines))
+    (dolist (line (split-string payload "\n"))
+      (push (concat "data: " line) lines))
+    (concat (string-join (nreverse lines) "\n") "\n\n")))
+
+(defun laravel-response-sse (events &optional status headers)
+  "Create a `text/event-stream' SSE HTTP response from EVENTS list."
+  (let ((chunks
+         (mapcar (lambda (ev)
+                   (if (and (listp ev) (keywordp (car ev))
+                            (or (plist-member ev :data) (plist-member ev :event)))
+                       (laravel-format-sse-event
+                        (plist-get ev :data)
+                        (plist-get ev :event)
+                        (plist-get ev :id)
+                        (plist-get ev :retry))
+                     (laravel-format-sse-event ev)))
+                 events)))
+    (laravel-make-response
+     :status (or status 200)
+     :headers (append '(("Content-Type" . "text/event-stream; charset=utf-8")
+                        ("Cache-Control" . "no-cache")
+                        ("Connection" . "keep-alive"))
+                      headers)
+     :body (apply #'concat chunks))))
 
 (defun laravel--normalize-for-json (val)
   "Convert Elisp plists, alists, and structs recursively for `json-serialize'."

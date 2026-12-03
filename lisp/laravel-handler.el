@@ -55,6 +55,7 @@
 Before BODY, an optional docstring and an optional extractor spec plist may
 appear in either order.  Supported spec keys:
   :auth          Non-nil to require an authenticated user (401 otherwise)
+  :inject        List of `SYM' or `(VAR SERVICE-SYM)' container injections
   :route-models  List of `(VAR MODEL &key param belongs-to)' bindings
   :authorize     `(ABILITY SUBJECT)' or list of `(ABILITY SUBJECT)' checks
   :validate      Validation rules passed to `laravel-validate'
@@ -73,11 +74,18 @@ appear in either order.  Supported spec keys:
        ((and (null spec) (consp (car rest)) (keywordp (caar rest)))
         (setq spec (pop rest)))))
     (let* ((auth-req (plist-get spec :auth))
+           (inject-specs (plist-get spec :inject))
            (rm-specs (plist-get spec :route-models))
            (authz-spec (plist-get spec :authorize))
            (val-spec (plist-get spec :validate))
            (input-var (or (plist-get spec :input-var) 'input))
            (bind-spec (plist-get spec :bind))
+           (inject-bindings
+            (mapcar (lambda (s)
+                      (if (consp s)
+                          `(,(car s) (laravel-make ',(cadr s)))
+                        `(,s (laravel-make ',s))))
+                    inject-specs))
            (rm-expanded (mapcar (lambda (s) (laravel--expand-route-model-spec req-sym s))
                                 rm-specs))
            (rm-bindings (mapcar #'car rm-expanded))
@@ -107,6 +115,8 @@ appear in either order.  Supported spec keys:
         (setq inner-body (append rm-guards inner-body)))
       (when rm-bindings
         (setq inner-body `((let* ,rm-bindings ,@inner-body))))
+      (when inject-bindings
+        (setq inner-body `((let* ,inject-bindings ,@inner-body))))
       (when auth-req
         (setq inner-body
               (cons `(unless (laravel-auth-check ,req-sym)

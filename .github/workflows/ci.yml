@@ -22,7 +22,7 @@ jobs:
           emacs --batch -Q -L lisp --eval '(setq byte-compile-error-on-warn t)' -f batch-byte-compile lisp/*.el
       - name: Run ERT test suite
         run: |
-          emacs --batch -Q -L lisp -L tests -l tests/test-helper.el -l tests/core-test.el -l tests/feature-test.el -l tests/server-test.el -f ert-run-tests-batch-and-exit
+          emacs --batch -Q -L lisp -L tests -l tests/test-helper.el -l tests/core-test.el -l tests/feature-test.el -l tests/server-test.el -l tests/advanced-test.el -f ert-run-tests-batch-and-exit
           emacs --batch -Q -l examples/todo/tests/todo-test.el -f ert-run-tests-batch-and-exit
           emacs --batch -Q -l examples/bbs/tests/bbs-test.el -f ert-run-tests-batch-and-exit
           emacs --batch -Q -l examples/chat/tests/chat-test.el -f ert-run-tests-batch-and-exit

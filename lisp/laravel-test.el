@@ -285,6 +285,12 @@ Returns `(WIRE-BYTES . CONTENT-TYPE-HEADER)'."
       (should (equal actual location))))
   res)
 
+(defun laravel-assert-header (res name expected)
+  "Assert RES header NAME equals EXPECTED and return RES."
+  (should (equal (cdr (assoc-string name (laravel-response-headers res) t))
+                 expected))
+  res)
+
 (defun laravel-assert-see (res text)
   "Assert RES body contains TEXT and return RES."
   (should (string-match-p (regexp-quote text) (or (laravel-response-body res) "")))
@@ -446,6 +452,123 @@ Returns `(WIRE-BYTES . CONTENT-TYPE-HEADER)'."
 (defun laravel-assert-storage-missing (rel-path &optional disk app)
   "Assert REL-PATH does not exist on storage DISK for APP."
   (should-not (laravel-storage-exists-p rel-path disk app)))
+
+(defun laravel--recorded-http-exchanges (&optional app)
+  "Return recorded `(CLIENT-REQUEST . CLIENT-RESPONSE)' pairs on APP."
+  (let ((state (gethash 'http (laravel-app-fakes (laravel-app app)))))
+    (and (listp state) (plist-get state :recorded))))
+
+(defun laravel--match-http-exchange-p (pair pred-or-url)
+  "Test recorded HTTP PAIR against URL pattern string or predicate PRED-OR-URL."
+  (let ((req (car pair))
+        (res (cdr pair)))
+    (cond
+     ((stringp pred-or-url)
+      (string-match-p (laravel--wildcard-to-regexp pred-or-url)
+                      (laravel-client-request-url req)))
+     ((functionp pred-or-url)
+      (if (= (cdr (func-arity pred-or-url)) 1)
+          (funcall pred-or-url req)
+        (funcall pred-or-url req res)))
+     (t nil))))
+
+(defun laravel-assert-http-sent (pred-or-url &optional app)
+  "Assert at least one outgoing HTTP request matched PRED-OR-URL."
+  (let ((recorded (laravel--recorded-http-exchanges app)))
+    (should (cl-some (lambda (pair) (laravel--match-http-exchange-p pair pred-or-url))
+                     recorded))))
+
+(defun laravel-assert-http-not-sent (pred-or-url &optional app)
+  "Assert no outgoing HTTP request matched PRED-OR-URL."
+  (let ((recorded (laravel--recorded-http-exchanges app)))
+    (should-not (cl-some (lambda (pair) (laravel--match-http-exchange-p pair pred-or-url))
+                         recorded))))
+
+(defun laravel-assert-http-sent-count (expected &optional app)
+  "Assert exactly EXPECTED outgoing HTTP requests were recorded."
+  (should (= (length (laravel--recorded-http-exchanges app)) expected)))
+
+(defun laravel-assert-http-nothing-sent (&optional app)
+  "Assert zero outgoing HTTP requests were recorded."
+  (laravel-assert-http-sent-count 0 app))
+
+(defun laravel-fake-mail (&optional app)
+  "Enable mail faking on APP."
+  (puthash 'mail t (laravel-app-fakes (laravel-app app))))
+
+(defun laravel-assert-mail-sent (mailable-or-pred &optional pred app)
+  "Assert mail matching MAILABLE-OR-PRED (and optional PRED) was sent."
+  (let* ((recorded (gethash 'mail (laravel-app-fakes (laravel-app app))))
+         (items (if (listp recorded) recorded nil))
+         (matched (cl-remove-if-not
+                   (lambda (msg)
+                     (and (cond
+                           ((symbolp mailable-or-pred)
+                            (eq (plist-get msg :mailable) mailable-or-pred))
+                           ((functionp mailable-or-pred)
+                            (funcall mailable-or-pred msg))
+                           (t t))
+                          (or (null pred) (funcall pred msg))))
+                   items)))
+    (should matched)))
+
+(defun laravel-assert-mail-not-sent (mailable-sym &optional app)
+  "Assert mailable MAILABLE-SYM was not sent."
+  (let* ((recorded (gethash 'mail (laravel-app-fakes (laravel-app app))))
+         (items (if (listp recorded) recorded nil)))
+    (should-not (cl-some (lambda (msg) (eq (plist-get msg :mailable) mailable-sym))
+                         items))))
+
+(defun laravel-assert-mail-nothing-sent (&optional app)
+  "Assert no emails were sent on APP."
+  (let ((recorded (gethash 'mail (laravel-app-fakes (laravel-app app)))))
+    (should (or (null recorded) (eq recorded t)))))
+
+(defun laravel-fake-notifications (&optional app)
+  "Enable notification faking on APP."
+  (puthash 'notifications t (laravel-app-fakes (laravel-app app))))
+
+(defun laravel-assert-notification-sent (notifiable notif-sym &optional pred app)
+  "Assert NOTIF-SYM was sent to NOTIFIABLE (optionally matching PRED)."
+  (let* ((recorded (gethash 'notifications (laravel-app-fakes (laravel-app app))))
+         (items (if (listp recorded) recorded nil))
+         (target-id (if (listp notifiable) (plist-get notifiable :id) notifiable))
+         (matched (cl-remove-if-not
+                   (lambda (entry)
+                     (let* ((n (plist-get entry :notifiable))
+                            (nid (if (listp n) (plist-get n :id) n)))
+                       (and (equal nid target-id)
+                            (eq (plist-get entry :type) notif-sym)
+                            (or (null pred) (funcall pred entry)))))
+                   items)))
+    (should matched)))
+
+(defun laravel-assert-notification-not-sent (notifiable notif-sym &optional app)
+  "Assert NOTIF-SYM was not sent to NOTIFIABLE."
+  (let* ((recorded (gethash 'notifications (laravel-app-fakes (laravel-app app))))
+         (items (if (listp recorded) recorded nil))
+         (target-id (if (listp notifiable) (plist-get notifiable :id) notifiable)))
+    (should-not (cl-some (lambda (entry)
+                           (let* ((n (plist-get entry :notifiable))
+                                  (nid (if (listp n) (plist-get n :id) n)))
+                             (and (equal nid target-id)
+                                  (eq (plist-get entry :type) notif-sym))))
+                         items))))
+
+(defun laravel-assert-process-ran (pred-or-cmd &optional app)
+  "Assert a faked subprocess matching PRED-OR-CMD ran on APP."
+  (let* ((state (gethash 'processes (laravel-app-fakes (laravel-app app))))
+         (recorded (and (listp state) (plist-get state :recorded))))
+    (should (cl-some
+             (lambda (res)
+               (let ((cmd-str (string-join (plist-get res :command) " ")))
+                 (cond
+                  ((stringp pred-or-cmd)
+                   (string-match-p (laravel--wildcard-to-regexp pred-or-cmd) cmd-str))
+                  ((functionp pred-or-cmd)
+                   (funcall pred-or-cmd res))
+                  (t nil))))
+             recorded))))
 
 (provide 'laravel-test)
 ;;; laravel-test.el ends here

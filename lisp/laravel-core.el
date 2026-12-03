@@ -182,6 +182,12 @@
     (puthash abstract value (laravel-app-instances a))
     value))
 
+(defun laravel-scoped (abstract factory &optional app)
+  "Register a request-scoped FACTORY for ABSTRACT in APP's container."
+  (let ((a (laravel-app app)))
+    (puthash abstract (cons :scoped factory) (laravel-app-bindings a))
+    abstract))
+
 (defun laravel-make (abstract &optional app &rest args)
   "Resolve ABSTRACT from APP's service container, passing ARGS to factory."
   (let* ((a (laravel-app app))
@@ -193,11 +199,28 @@
             (let ((val (apply singleton-fn a args)))
               (puthash abstract val (laravel-app-instances a))
               val)
-          (let ((factory-fn (gethash abstract (laravel-app-bindings a))))
-            (if factory-fn
-                (apply factory-fn a args)
+          (let ((binding (gethash abstract (laravel-app-bindings a))))
+            (cond
+             ((and (consp binding) (eq (car binding) :scoped))
+              (if (and laravel-current-request
+                       (fboundp 'laravel-request-attribute)
+                       (fboundp 'laravel-request-set-attribute))
+                  (let* ((cache (laravel-request-attribute :_scoped_services nil laravel-current-request))
+                         (cached (assq abstract cache)))
+                    (if cached
+                        (cdr cached)
+                      (let ((val (apply (cdr binding) a args)))
+                        (laravel-request-set-attribute
+                         :_scoped_services
+                         (cons (cons abstract val) cache)
+                         laravel-current-request)
+                        val)))
+                (apply (cdr binding) a args)))
+             ((functionp binding)
+              (apply binding a args))
+             (t
               (signal 'laravel-error
-                      (list (format "Service %S is not bound in container" abstract))))))))))
+                      (list (format "Service %S is not bound in container" abstract)))))))))))
 
 ;;; Time & Clock
 

@@ -34,7 +34,10 @@
 (require 'laravel-cache)
 (require 'laravel-async)
 (require 'laravel-storage)
+(require 'laravel-http-client)
 (require 'laravel-broadcast)
+(require 'laravel-mail)
+(require 'laravel-features)
 (require 'laravel-handler)
 (require 'laravel-console)
 
@@ -270,13 +273,16 @@ and forwards remaining options to `laravel-configure'."
   "Execute the full HTTP request lifecycle for REQ against booted APP."
   (laravel-boot app)
   (laravel-with-app app
-    (let ((laravel-current-request req))
-      (laravel-run-pipeline
-       '(laravel-error-handler-middleware
-         laravel-method-override-middleware)
-       req
-       (lambda (r)
-         (laravel--dispatch-matched-route app r))))))
+    (let* ((laravel-current-request req)
+           (res (laravel-run-pipeline
+                 '(laravel-error-handler-middleware
+                   laravel-method-override-middleware)
+                 req
+                 (lambda (r)
+                   (laravel--dispatch-matched-route app r)))))
+      (dolist (ck (laravel-request-pending-cookies req))
+        (apply #'laravel-response-with-cookie res ck))
+      res)))
 
 (setq laravel-server-dispatcher #'laravel-handle-request)
 

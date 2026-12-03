@@ -33,7 +33,8 @@
   (casts nil)
   (relations nil)
   (scopes nil)
-  (hooks nil))
+  (hooks nil)
+  (searchable nil))
 
 (defvar laravel--registered-models (make-hash-table :test 'eq)
   "Global registry of `laravel-model-meta' definitions.")
@@ -94,7 +95,8 @@
 (defmacro laravel-defmodel (name &rest opts)
   "Declare an Eloquent-style model NAME with keyword OPTS.
 Options: `:table', `:primary-key', `:route-key', `:timestamps',
-`:soft-deletes', `:hidden', `:fillable', `:relations', `:scopes', `:hooks'."
+`:soft-deletes', `:hidden', `:fillable', `:relations', `:scopes',
+`:hooks', `:searchable'."
   (declare (indent 1))
   (let* ((table (or (plist-get opts :table)
                     (laravel-pluralize (laravel-symbol-to-snake name))))
@@ -107,6 +109,7 @@ Options: `:table', `:primary-key', `:route-key', `:timestamps',
          (relations (plist-get opts :relations))
          (scopes (plist-get opts :scopes))
          (hooks (plist-get opts :hooks))
+         (searchable (plist-get opts :searchable))
          (s (symbol-name name)))
     `(progn
        (puthash ',name
@@ -121,7 +124,8 @@ Options: `:table', `:primary-key', `:route-key', `:timestamps',
                  :fillable ,fillable
                  :relations ,relations
                  :scopes ,scopes
-                 :hooks ,hooks)
+                 :hooks ,hooks
+                 :searchable ,searchable)
                 laravel--registered-models)
        (defun ,(intern (format "%s-query" s)) ()
          ,(format "Start a query builder for `%s' records." s)
@@ -147,6 +151,9 @@ Options: `:table', `:primary-key', `:route-key', `:timestamps',
        (defun ,(intern (format "%s-save" s)) (record)
          ,(format "Persist changes on `%s' RECORD." s)
          (laravel-model-save ',name record))
+       (defun ,(intern (format "%s-search" s)) (query &optional limit)
+         ,(format "Full-text search `%s' records matching QUERY via FTS5." s)
+         (laravel-model-search ',name query limit))
        ',name)))
 
 ;;; Model CRUD & Querying
@@ -204,6 +211,47 @@ Options: `:table', `:primary-key', `:route-key', `:timestamps',
   "Return all records for MODEL-SYM."
   (laravel-get (laravel-model-query model-sym)))
 
+(defun laravel--model-fts-table (meta)
+  "Return FTS5 virtual table name for model META."
+  (concat (laravel-model-meta-table meta) "_fts"))
+
+(defun laravel--sync-model-fts (meta record)
+  "Sync searchable columns of RECORD into model META's FTS5 index if present."
+  (let ((cols (laravel-model-meta-searchable meta)))
+    (when (and cols record)
+      (let ((fts-tbl (laravel--model-fts-table meta)))
+        (when (laravel-schema-has-table-p fts-tbl)
+          (let* ((pk-kw (laravel--kw-for-col (laravel-model-meta-primary-key meta)))
+                 (rid (plist-get record pk-kw))
+                 (fields nil))
+            (dolist (c cols)
+              (let ((kw (laravel--kw-for-col c)))
+                (setq fields (plist-put fields kw (or (plist-get record kw) "")))))
+            (laravel-fts-upsert fts-tbl rid fields)))))))
+
+(defun laravel--remove-model-fts (meta id)
+  "Remove primary key ID from model META's FTS5 index if present."
+  (when (and id (laravel-model-meta-searchable meta))
+    (let ((fts-tbl (laravel--model-fts-table meta)))
+      (when (laravel-schema-has-table-p fts-tbl)
+        (laravel-fts-delete fts-tbl id)))))
+
+(defun laravel-model-search (model-sym query &optional limit)
+  "Search MODEL-SYM via FTS5 virtual table and return hydrated rows by BM25 rank."
+  (let* ((meta (laravel--get-model-meta model-sym))
+         (fts-tbl (laravel--model-fts-table meta))
+         (hits (laravel-fts-search fts-tbl query limit))
+         (ids (mapcar (lambda (h) (plist-get h :record_id)) hits)))
+    (if (null ids)
+        nil
+      (let* ((pk (laravel-model-meta-primary-key meta))
+             (pk-kw (laravel--kw-for-col pk))
+             (rows (laravel-get (laravel-where-in (laravel-model-query model-sym) pk ids)))
+             (by-id (make-hash-table :test 'equal)))
+        (dolist (r rows)
+          (puthash (plist-get r pk-kw) r by-id))
+        (delq nil (mapcar (lambda (id) (gethash id by-id)) ids))))))
+
 (defun laravel-model-create (model-sym attrs)
   "Insert a new MODEL-SYM record from ATTRS plist and return it."
   (let* ((meta (laravel--get-model-meta model-sym))
@@ -217,6 +265,7 @@ Options: `:table', `:primary-key', `:route-key', `:timestamps',
         (setq data (plist-put data :updated_at now))))
     (let* ((id (laravel-insert (laravel-model-query model-sym) data))
            (created (laravel-model-find model-sym id)))
+      (laravel--sync-model-fts meta created)
       (laravel--run-model-hook meta :created created)
       created)))
 
@@ -233,6 +282,7 @@ Options: `:table', `:primary-key', `:route-key', `:timestamps',
         (setq data (plist-put data :updated_at (laravel-now-sql)))))
     (laravel-update (laravel-where (laravel-model-query model-sym) pk id) data)
     (let ((updated (laravel-model-find model-sym id)))
+      (laravel--sync-model-fts meta updated)
       (laravel--run-model-hook meta :updated updated)
       updated)))
 
@@ -259,6 +309,7 @@ Options: `:table', `:primary-key', `:route-key', `:timestamps',
     (prog1 (if (laravel-model-meta-soft-deletes meta)
                (laravel-update qb (list :deleted_at (laravel-now-sql)))
              (laravel-delete qb))
+      (laravel--remove-model-fts meta id)
       (when target (laravel--run-model-hook meta :deleted target)))))
 
 (defun laravel-model-restore (model-sym record-or-id)
@@ -418,35 +469,159 @@ Options: `:table', `:primary-key', `:route-key', `:timestamps',
                      (plist-put (copy-sequence r) rel-kw
                                 (gethash (plist-get r lk-kw) by-id)))
                    rows)))
+        ('belongs-to-many
+         (cl-destructuring-bind (pivot-tbl fk rk local-key rel-pk target-mod)
+             (laravel--resolve-btm-meta model-sym rel-name opts)
+           (let* ((lk-kw (laravel--kw-for-col local-key))
+                  (fk-kw (laravel--kw-for-col fk))
+                  (rk-kw (laravel--kw-for-col rk))
+                  (rpk-kw (laravel--kw-for-col rel-pk))
+                  (ids (delete-dups (delq nil (mapcar (lambda (r) (plist-get r lk-kw)) rows))))
+                  (pivots (when ids
+                            (laravel-get (laravel-where-in (laravel-table pivot-tbl) fk ids))))
+                  (rel-ids (delete-dups (delq nil (mapcar (lambda (p) (plist-get p rk-kw)) pivots))))
+                  (related (when rel-ids
+                             (laravel-get (laravel-where-in (laravel-model-query target-mod)
+                                                            rel-pk rel-ids))))
+                  (by-rel-id (make-hash-table :test 'equal))
+                  (grouped (make-hash-table :test 'equal)))
+             (dolist (rel-row related)
+               (puthash (plist-get rel-row rpk-kw) rel-row by-rel-id))
+             (dolist (p pivots)
+               (let ((owner-id (plist-get p fk-kw))
+                     (item (gethash (plist-get p rk-kw) by-rel-id)))
+                 (when item
+                   (puthash owner-id (append (gethash owner-id grouped) (list item)) grouped))))
+             (mapcar (lambda (r)
+                       (plist-put (copy-sequence r) rel-kw
+                                  (gethash (plist-get r lk-kw) grouped)))
+                     rows))))
         (_ rows)))))
+
+(defun laravel--resolve-btm-meta (model-sym rel-name opts)
+  "Resolve `(PIVOT-TBL FK RK LOCAL-KEY REL-PK TARGET-MOD)' for `belongs-to-many'."
+  (let* ((target-model (or (plist-get opts :model)
+                           (intern (string-trim-right (symbol-name rel-name) "s"))))
+         (m1 (laravel-symbol-to-snake model-sym))
+         (m2 (laravel-symbol-to-snake target-model))
+         (default-pivot (string-join (sort (list m1 m2) #'string<) "_"))
+         (pivot-tbl (laravel--quote-ident (or (plist-get opts :pivot) default-pivot)))
+         (fk (or (plist-get opts :foreign-key) (intern (concat m1 "_id"))))
+         (rk (or (plist-get opts :related-key) (intern (concat m2 "_id"))))
+         (local-key (or (plist-get opts :local-key) 'id))
+         (rel-pk (or (plist-get opts :related-pk) 'id)))
+    (list pivot-tbl fk rk local-key rel-pk target-model)))
+
+(defun laravel--normalize-id-list (items)
+  "Normalize single item or list ITEMS (records or IDs) into a list of IDs."
+  (let ((seq (if (and (listp items) (not (keywordp (car items))))
+                 items
+               (list items))))
+    (delq nil (mapcar (lambda (x) (if (listp x) (plist-get x :id) x)) seq))))
+
+(defun laravel-attach (record rel-name related &optional pivot-attrs)
+  "Attach RELATED ID(s) or model(s) onto RECORD's `belongs-to-many' REL-NAME."
+  (let* ((model-sym (or (plist-get record :_model)
+                        (signal 'laravel-error '("Record lacks :_model metadata"))))
+         (spec (laravel--find-relation-spec model-sym rel-name))
+         (opts (cddr spec)))
+    (cl-destructuring-bind (pivot-tbl fk rk local-key _rel-pk _tmod)
+        (laravel--resolve-btm-meta model-sym rel-name opts)
+      (let* ((owner-id (plist-get record (laravel--kw-for-col local-key)))
+             (fk-kw (laravel--kw-for-col fk))
+             (rk-kw (laravel--kw-for-col rk))
+             (target-ids (laravel--normalize-id-list related))
+             (existing (laravel-pluck
+                        (laravel-where (laravel-table pivot-tbl) fk owner-id)
+                        rk)))
+        (dolist (tid target-ids)
+          (unless (member tid existing)
+            (laravel-insert
+             (laravel-table pivot-tbl)
+             (append (list fk-kw owner-id rk-kw tid)
+                     (laravel--normalize-attrs pivot-attrs)))))
+        target-ids))))
+
+(defun laravel-detach (record rel-name &optional related)
+  "Detach RELATED ID(s) (or all if nil) from RECORD's `belongs-to-many' REL-NAME."
+  (let* ((model-sym (or (plist-get record :_model)
+                        (signal 'laravel-error '("Record lacks :_model metadata"))))
+         (spec (laravel--find-relation-spec model-sym rel-name))
+         (opts (cddr spec)))
+    (cl-destructuring-bind (pivot-tbl fk rk local-key _rel-pk _tmod)
+        (laravel--resolve-btm-meta model-sym rel-name opts)
+      (let* ((owner-id (plist-get record (laravel--kw-for-col local-key)))
+             (qb (laravel-where (laravel-table pivot-tbl) fk owner-id)))
+        (when related
+          (setq qb (laravel-where-in qb rk (laravel--normalize-id-list related))))
+        (laravel-delete qb)))))
+
+(defun laravel-sync (record rel-name related)
+  "Sync RECORD's `belongs-to-many' REL-NAME to match RELATED IDs/records.
+Returns plist `(:attached IDS :detached IDS)'."
+  (let* ((model-sym (or (plist-get record :_model)
+                        (signal 'laravel-error '("Record lacks :_model metadata"))))
+         (spec (laravel--find-relation-spec model-sym rel-name))
+         (opts (cddr spec)))
+    (cl-destructuring-bind (pivot-tbl fk rk local-key _rel-pk _tmod)
+        (laravel--resolve-btm-meta model-sym rel-name opts)
+      (let* ((owner-id (plist-get record (laravel--kw-for-col local-key)))
+             (desired (delete-dups (laravel--normalize-id-list related)))
+             (current (laravel-pluck
+                       (laravel-where (laravel-table pivot-tbl) fk owner-id)
+                       rk))
+             (to-detach (cl-set-difference current desired :test #'equal))
+             (to-attach (cl-set-difference desired current :test #'equal)))
+        (when to-detach
+          (laravel-detach record rel-name to-detach))
+        (when to-attach
+          (laravel-attach record rel-name to-attach))
+        (list :attached to-attach :detached to-detach)))))
 
 (defun laravel--attach-counts (model-sym rows rel-name)
   "Attach `<rel-name>_count' counts onto ROWS of MODEL-SYM."
   (if (null rows)
       rows
     (let* ((spec (laravel--find-relation-spec model-sym rel-name))
+           (kind (car spec))
            (opts (cddr spec))
-           (target-model (or (plist-get opts :model) rel-name))
-           (target-meta (laravel--get-model-meta target-model))
-           (fk (or (plist-get opts :foreign-key)
-                   (intern (format "%s_id" model-sym))))
-           (local-key (or (plist-get opts :local-key) 'id))
-           (lk-kw (laravel--kw-for-col local-key))
-           (fk-col (laravel--quote-ident fk))
            (count-kw (intern (format ":%s_count" (laravel--quote-ident rel-name))))
-           (ids (delete-dups (delq nil (mapcar (lambda (r) (plist-get r lk-kw)) rows))))
            (counts (make-hash-table :test 'equal)))
-      (when ids
-        (let* ((placeholders (mapconcat (lambda (_) "?") ids ", "))
-               (sql (format "SELECT %s AS k, COUNT(*) AS c FROM %s WHERE %s IN (%s) GROUP BY %s"
-                            fk-col (laravel-model-meta-table target-meta)
-                            fk-col placeholders fk-col)))
-          (dolist (r (laravel-db-select sql ids))
-            (puthash (plist-get r :k) (plist-get r :c) counts))))
-      (mapcar (lambda (r)
-                (plist-put (copy-sequence r) count-kw
-                           (gethash (plist-get r lk-kw) counts 0)))
-              rows))))
+      (if (eq kind 'belongs-to-many)
+          (cl-destructuring-bind (pivot-tbl fk _rk local-key _rel-pk _tmod)
+              (laravel--resolve-btm-meta model-sym rel-name opts)
+            (let* ((lk-kw (laravel--kw-for-col local-key))
+                   (fk-col (laravel--quote-ident fk))
+                   (ids (delete-dups (delq nil (mapcar (lambda (r) (plist-get r lk-kw)) rows)))))
+              (when ids
+                (let* ((placeholders (mapconcat (lambda (_) "?") ids ", "))
+                       (sql (format "SELECT %s AS k, COUNT(*) AS c FROM %s WHERE %s IN (%s) GROUP BY %s"
+                                    fk-col pivot-tbl fk-col placeholders fk-col)))
+                  (dolist (r (laravel-db-select sql ids))
+                    (puthash (plist-get r :k) (plist-get r :c) counts))))
+              (mapcar (lambda (r)
+                        (plist-put (copy-sequence r) count-kw
+                                   (gethash (plist-get r lk-kw) counts 0)))
+                      rows)))
+        (let* ((target-model (or (plist-get opts :model) rel-name))
+               (target-meta (laravel--get-model-meta target-model))
+               (fk (or (plist-get opts :foreign-key)
+                       (intern (format "%s_id" model-sym))))
+               (local-key (or (plist-get opts :local-key) 'id))
+               (lk-kw (laravel--kw-for-col local-key))
+               (fk-col (laravel--quote-ident fk))
+               (ids (delete-dups (delq nil (mapcar (lambda (r) (plist-get r lk-kw)) rows)))))
+          (when ids
+            (let* ((placeholders (mapconcat (lambda (_) "?") ids ", "))
+                   (sql (format "SELECT %s AS k, COUNT(*) AS c FROM %s WHERE %s IN (%s) GROUP BY %s"
+                                fk-col (laravel-model-meta-table target-meta)
+                                fk-col placeholders fk-col)))
+              (dolist (r (laravel-db-select sql ids))
+                (puthash (plist-get r :k) (plist-get r :c) counts))))
+          (mapcar (lambda (r)
+                    (plist-put (copy-sequence r) count-kw
+                               (gethash (plist-get r lk-kw) counts 0)))
+                  rows))))))
 
 (defun laravel--hydrate-model-rows (qb rows)
   "Tag ROWS with `:_model', apply eager loads and relation counts for QB."

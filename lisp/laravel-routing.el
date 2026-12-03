@@ -15,6 +15,7 @@
 (require 'subr-x)
 (require 'url-util)
 (require 'laravel-core)
+(require 'laravel-crypt)
 (require 'laravel-http)
 
 (cl-defstruct (laravel-route
@@ -135,44 +136,144 @@ Returns `(ROUTE . PARAMS-ALIST)' or nil."
                  (setq idx (1+ idx)))
                (cons route (nreverse params))))))
 
+(defun laravel--params-to-alist (params)
+  "Normalize plist or alist PARAMS into an alist of `(STRING-KEY . STRING-VAL)'."
+  (cond
+   ((null params) nil)
+   ((keywordp (car params))
+    (let ((out nil)
+          (cur params))
+      (while cur
+        (let* ((k (substring (symbol-name (car cur)) 1))
+               (v (cadr cur)))
+          (unless (null v)
+            (push (cons k (if (and (listp v) (plist-get v :id))
+                              (format "%s" (plist-get v :id))
+                            (format "%s" v)))
+                  out)))
+        (setq cur (cddr cur)))
+      (nreverse out)))
+   ((consp (car params))
+    (let (out)
+      (dolist (kv params)
+        (unless (null (cdr kv))
+          (let ((k (if (symbolp (car kv)) (symbol-name (car kv)) (format "%s" (car kv))))
+                (v (cdr kv)))
+            (push (cons k (if (and (listp v) (plist-get v :id))
+                              (format "%s" (plist-get v :id))
+                            (format "%s" v)))
+                  out))))
+      (nreverse out)))
+   (t nil)))
+
+(defun laravel--format-query-string (alist)
+  "Encode ALIST of `(KEY . VAL)' pairs into a URL query string."
+  (mapconcat (lambda (kv)
+               (format "%s=%s"
+                       (url-hexify-string (format "%s" (car kv)))
+                       (url-hexify-string (format "%s" (cdr kv)))))
+             alist
+             "&"))
+
 (defun laravel-route-url (name &optional params app)
-  "Generate URL path for named route NAME substituting PARAMS (plist or alist)."
+  "Generate URL path for named route NAME substituting PARAMS (plist or alist).
+Unused keys in PARAMS are appended as query-string parameters."
   (let* ((a (laravel-app app))
          (router (laravel-app-router a))
          (route (and router (gethash name (laravel-router-named-routes router)))))
     (unless route
       (signal 'laravel-error (list (format "Route `%s' is not defined" name))))
     (let* ((uri (laravel-route-uri route))
-           (used-keys nil)
-           (param-lookup
-            (lambda (sym)
-              (let ((s (symbol-name sym))
-                    (kw (intern (concat ":" (symbol-name sym)))))
-                (cond
-                 ((null params) nil)
-                 ((keywordp (car params)) (plist-get params kw))
-                 ((consp (car params))
-                  (cdr (or (assq sym params) (assoc s params))))
-                 (t nil))))))
+           (pairs (laravel--params-to-alist params))
+           (used-keys nil))
       (dolist (p (laravel-route-param-names route))
-        (let ((val (funcall param-lookup p)))
-          (when val
-            (push p used-keys)
-            (let ((val-str (cond
-                            ((stringp val) val)
-                            ((numberp val) (number-to-string val))
-                            ((and (listp val) (plist-get val :id))
-                             (format "%s" (plist-get val :id)))
-                            (t (format "%s" val)))))
-              (setq uri (replace-regexp-in-string
-                         (format "{%s\\??}" (regexp-quote (symbol-name p)))
-                         (url-hexify-string val-str)
-                         uri t t))))))
-      uri)))
+        (let* ((pname (symbol-name p))
+               (snake (replace-regexp-in-string "-" "_" pname))
+               (found (or (assoc pname pairs) (assoc snake pairs))))
+          (when found
+            (push (car found) used-keys)
+            (setq uri (replace-regexp-in-string
+                       (format "{%s\\??}" (regexp-quote pname))
+                       (url-hexify-string (cdr found))
+                       uri t t)))))
+      ;; Strip any unpopulated optional `{param?}' segments
+      (setq uri (laravel--normalize-uri
+                 (replace-regexp-in-string "/?{[A-Za-z0-9_-]+\\?}" "" uri)))
+      (let ((extra (cl-remove-if (lambda (kv) (member (car kv) used-keys)) pairs)))
+        (if extra
+            (concat uri "?" (laravel--format-query-string extra))
+          uri)))))
+
+(defun laravel-url (path &optional query app)
+  "Build absolute URL from APP's base URL, PATH, and optional QUERY plist/alist."
+  (let* ((base (string-trim-right (laravel-app-url (laravel-app app)) "/+"))
+         (norm (laravel--normalize-uri path))
+         (q-alist (laravel--params-to-alist query)))
+    (concat base norm
+            (if q-alist (concat "?" (laravel--format-query-string q-alist)) ""))))
 
 (defun laravel-redirect-route (name &optional params status)
   "Return a redirect `laravel-response' to named route NAME with PARAMS."
   (laravel-redirect (laravel-route-url name params) status))
+
+;;; Signed URLs
+
+(defun laravel--canonical-url-for-signing (path query-alist)
+  "Build canonical string from PATH and sorted QUERY-ALIST (excluding signature)."
+  (let* ((filtered (cl-remove-if (lambda (kv) (string= (car kv) "signature"))
+                                 query-alist))
+         (sorted (sort (copy-sequence filtered)
+                       (lambda (a b) (string< (car a) (car b)))))
+         (norm-path (laravel--normalize-uri path)))
+    (if sorted
+        (concat norm-path "?" (laravel--format-query-string sorted))
+      norm-path)))
+
+(defun laravel-signed-url (path &optional query expires-in app)
+  "Generate HMAC-signed URL path for PATH with optional QUERY and EXPIRES-IN secs."
+  (let* ((a (laravel-app app))
+         (split (split-string path "\\?"))
+         (clean-path (car split))
+         (existing-q (and (cadr split) (laravel-parse-query-string (cadr split))))
+         (q-alist (append existing-q (laravel--params-to-alist query))))
+    (when expires-in
+      (setq q-alist (append q-alist
+                            (list (cons "expires"
+                                        (number-to-string (+ (laravel-now-unix) expires-in)))))))
+    (let* ((canonical (laravel--canonical-url-for-signing clean-path q-alist))
+           (sig (laravel--hmac-sha256-hex (laravel--app-secret a) canonical))
+           (all-q (append q-alist (list (cons "signature" sig)))))
+      (concat (laravel--normalize-uri clean-path)
+              "?"
+              (laravel--format-query-string all-q)))))
+
+(defun laravel-signed-route-url (name &optional params app)
+  "Generate a tamper-proof signed URL for named route NAME with PARAMS."
+  (laravel-signed-url (laravel-route-url name params app) nil nil app))
+
+(defun laravel-temporary-signed-route-url (name expires-in &optional params app)
+  "Generate an expiring signed URL (EXPIRES-IN seconds) for named route NAME."
+  (laravel-signed-url (laravel-route-url name params app) nil expires-in app))
+
+(defun laravel-request-has-valid-signature-p (&optional req app)
+  "Return non-nil if REQ carries a valid (and unexpired) URL signature."
+  (let* ((r (laravel-request req))
+         (a (laravel-app app))
+         (q (laravel-request-query r))
+         (sig (cdr (assoc "signature" q)))
+         (exp-str (cdr (assoc "expires" q))))
+    (and (stringp sig)
+         (or (null exp-str)
+             (<= (laravel-now-unix) (string-to-number exp-str)))
+         (let* ((canonical (laravel--canonical-url-for-signing (laravel-request-path r) q))
+                (expected (laravel--hmac-sha256-hex (laravel--app-secret a) canonical)))
+           (laravel-constant-time-equal-p sig expected)))))
+
+(defun laravel-signed-middleware (req next)
+  "Require a valid signed URL on REQ, or abort with 403 Invalid signature."
+  (unless (laravel-request-has-valid-signature-p req)
+    (laravel-abort 403 "Invalid signature."))
+  (funcall next req))
 
 ;;; Resource & DSL Helpers
 
