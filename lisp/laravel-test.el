@@ -42,7 +42,7 @@
 (defmacro laravel-deftest (name opts &rest body)
   "Define an ERT feature test NAME with OPTS plist and BODY.
 OPTS supports:
-  :app         Expression returning a `laravel-app' (default `laravel-test-app-factory')
+  :app         Form returning `laravel-app' (or uses test factory)
   :refresh-db  Non-nil (default t) to run migrations on the test app
   :seed        Non-nil to run seeders after migrating"
   (declare (indent 2) (debug (&define name sexp def-body)))

@@ -187,7 +187,7 @@ Returns `(ROUTE . PARAMS-ALIST)' or nil."
      (t last))))
 
 (defun laravel-register-resources (router uri prefix-sym &rest opts)
-  "Register standard RESTful CRUD routes for URI using PREFIX-SYM-<action> handlers."
+  "Register RESTful CRUD routes on ROUTER for URI under PREFIX-SYM-<action>."
   (let* ((base (laravel--normalize-uri uri))
          (param (laravel--singularize-param base))
          (res-name (or (plist-get opts :name)

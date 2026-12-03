@@ -2,7 +2,7 @@
 
 (package "laravel"
          "0.1.0"
-         "A full-stack web framework for Emacs Lisp, inspired by Laravel")
+         "Full-stack web framework for Emacs Lisp")
 
 (website-url "https://github.com/emacs-php/laravel-elisp")
 (keywords "web" "framework" "http" "orm" "laravel")

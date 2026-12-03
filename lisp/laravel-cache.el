@@ -59,7 +59,7 @@
     value))
 
 (defun laravel-cache-remember (key ttl-seconds fn &optional app)
-  "Return cached KEY if present, otherwise compute via FN, store for TTL-SECONDS, and return."
+  "Return cached KEY if present; else compute FN and store for TTL-SECONDS."
   (let ((sentinel :laravel-cache-miss)
         (val (laravel-cache-get key :laravel-cache-miss app)))
     (if (not (eq val sentinel))

@@ -74,7 +74,7 @@
 ;;; Gates & Policies
 
 (defun laravel-define-gate (ability fn &optional app)
-  "Register authorization gate ABILITY with predicate FN `(fn user &optional subject)'."
+  "Register authorization gate ABILITY with FN `(fn user &optional subject)'."
   (puthash ability fn (laravel-app-gates (laravel-app app)))
   ability)
 
@@ -90,7 +90,7 @@
     ability))
 
 (defun laravel-can-p (ability &optional subject user)
-  "Return non-nil if USER (default current user) is authorized for ABILITY on SUBJECT."
+  "Return non-nil if USER is authorized for ABILITY on SUBJECT."
   (let* ((a (laravel-app))
          (u (or user (laravel-auth-user)))
          (model-sym (and (listp subject) (plist-get subject :_model)))

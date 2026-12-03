@@ -124,7 +124,8 @@
     task))
 
 (defun laravel-schedule-run (&optional app)
-  "Run any due scheduled tasks on APP based on `laravel-now-unix'. Returns ran names."
+  "Run due scheduled tasks on APP using `laravel-now-unix'.
+Returns the list of task names executed."
   (let* ((a (laravel-app app))
          (now (laravel-now-unix))
          (ran nil))

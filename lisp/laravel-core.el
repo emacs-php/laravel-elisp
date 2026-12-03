@@ -198,7 +198,7 @@
 ;;; Time & Clock
 
 (defun laravel-now ()
-  "Return the current time as an Emacs time value, respecting `laravel-current-time'."
+  "Return current time as an Emacs time value, honoring `laravel-current-time'."
   (cond
    ((null laravel-current-time) (current-time))
    ((numberp laravel-current-time) (seconds-to-time laravel-current-time))
