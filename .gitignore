@@ -2,6 +2,8 @@
 *.elc
 storage/database/*.sqlite
 storage/database/*.sqlite-*
+examples/*/storage/database/*.sqlite
+examples/*/storage/database/*.sqlite-*
 storage/logs/*.log
 storage/framework/sessions/*
 !storage/framework/sessions/.gitignore

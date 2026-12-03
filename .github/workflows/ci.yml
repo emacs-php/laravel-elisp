@@ -23,8 +23,12 @@ jobs:
       - name: Run ERT test suite
         run: |
           emacs --batch -Q -L lisp -L tests -l tests/test-helper.el -l tests/core-test.el -l tests/feature-test.el -l tests/server-test.el -f ert-run-tests-batch-and-exit
+          emacs --batch -Q -l examples/todo/tests/todo-test.el -f ert-run-tests-batch-and-exit
+          emacs --batch -Q -l examples/bbs/tests/bbs-test.el -f ert-run-tests-batch-and-exit
       - name: Smoke test Artisan CLI
         run: |
           ./bin/laravel list
           ./bin/laravel route:list
           ./bin/laravel inspire
+          ./examples/todo/bin/laravel route:list
+          ./examples/bbs/bin/laravel route:list
