@@ -33,6 +33,8 @@
 (require 'laravel-auth)
 (require 'laravel-cache)
 (require 'laravel-async)
+(require 'laravel-storage)
+(require 'laravel-broadcast)
 (require 'laravel-console)
 
 ;;; Application configuration & booting
@@ -162,6 +164,7 @@ Options:
                                        (laravel-request-path req))))
     (if (null matched)
         (or (laravel-serve-static req)
+            (laravel-serve-static req (laravel-storage-root 'public app) "/storage/")
             (let ((fallback (laravel-router-fallback router)))
               (if fallback
                   (laravel-coerce-response (funcall fallback req))

@@ -93,6 +93,8 @@
      `(let ,bindings (list ,@(mapcar #'laravel--expand-sexp-html body))))
     (`(let* ,bindings . ,body)
      `(let* ,bindings (list ,@(mapcar #'laravel--expand-sexp-html body))))
+    (`(when-let* ,bindings . ,body)
+     `(when-let* ,bindings (list ,@(mapcar #'laravel--expand-sexp-html body))))
     (`(progn . ,body)
      `(list ,@(mapcar #'laravel--expand-sexp-html body)))
     (`(each (,var ,seq) . ,body)

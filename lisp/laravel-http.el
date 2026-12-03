@@ -20,6 +20,16 @@
 
 ;;; Request structure
 
+(cl-defstruct (laravel-uploaded-file
+               (:constructor laravel-make-uploaded-file)
+               (:copier nil))
+  "Represents a multipart uploaded file."
+  (name nil)
+  (filename nil)
+  (mime-type "application/octet-stream")
+  (size 0)
+  (bytes ""))
+
 (cl-defstruct (laravel-request
                (:constructor laravel--make-request)
                (:copier nil))
@@ -31,6 +41,7 @@
   (cookies nil)
   (body "")
   (parsed-body :unparsed)
+  (files :unparsed)
   (route-params nil)
   (route nil)
   (session nil)
@@ -85,30 +96,170 @@
       (nreverse out))))
 
 
+(defun laravel-detect-mime (bytes &optional filename)
+  "Detect MIME type from magic BYTES, falling back to FILENAME extension."
+  (let ((b (or bytes ""))
+        (len (length (or bytes ""))))
+    (cond
+     ((and (>= len 8) (string= (substring b 0 8) "\x89PNG\r\n\x1a\n"))
+      "image/png")
+     ((and (>= len 3) (string= (substring b 0 3) "\xff\xd8\xff"))
+      "image/jpeg")
+     ((and (>= len 6) (or (string= (substring b 0 6) "GIF87a")
+                          (string= (substring b 0 6) "GIF89a")))
+      "image/gif")
+     ((and (>= len 12)
+           (string= (substring b 0 4) "RIFF")
+           (string= (substring b 8 12) "WEBP"))
+      "image/webp")
+     ((and (>= len 5) (string= (substring b 0 5) "%PDF-"))
+      "application/pdf")
+     (t
+      (let* ((ext (downcase (or (and filename (file-name-extension filename)) "")))
+             (by-ext (cdr (assoc ext laravel--mime-types))))
+        (if (and by-ext (string-prefix-p "image/" by-ext))
+            ;; Do not trust image extensions if magic bytes failed unless SVG
+            (if (string= ext "svg")
+                (let ((txt (decode-coding-string b 'utf-8)))
+                  (if (string-match-p "<svg[ \t\n>]" txt) "image/svg+xml" "application/octet-stream"))
+              "application/octet-stream")
+          (or by-ext "application/octet-stream")))))))
+
+(defun laravel--parse-multipart (raw-body content-type)
+  "Parse RFC 7578 multipart/form-data RAW-BODY using boundary in CONTENT-TYPE.
+Returns `(TEXT-PLIST . FILES-ALIST)'."
+  (if (not (string-match "boundary=\"?\\([^\"\r\n; \t]+\\)\"?" content-type))
+      (cons nil nil)
+    (let* ((boundary (match-string 1 content-type))
+           (raw (if (multibyte-string-p raw-body)
+                    (encode-coding-string raw-body 'utf-8)
+                  raw-body))
+           (delim (concat "--" boundary))
+           (text-plist nil)
+           (files-alist nil)
+           (pos (string-match (regexp-quote delim) raw)))
+      (while pos
+        (let ((after-delim (+ pos (length delim))))
+          (if (and (<= (+ after-delim 2) (length raw))
+                   (string= (substring raw after-delim (+ after-delim 2)) "--"))
+              (setq pos nil)
+            (let ((part-start
+                   (cond
+                    ((and (<= (+ after-delim 2) (length raw))
+                          (string= (substring raw after-delim (+ after-delim 2)) "\r\n"))
+                     (+ after-delim 2))
+                    ((and (< after-delim (length raw))
+                          (= (aref raw after-delim) ?\n))
+                     (1+ after-delim))
+                    (t after-delim)))
+                  (next-pos (string-match (regexp-quote delim) raw after-delim)))
+              (if (null next-pos)
+                  (setq pos nil)
+                (let* ((part-end
+                        (cond
+                         ((and (>= (- next-pos 2) part-start)
+                               (string= (substring raw (- next-pos 2) next-pos) "\r\n"))
+                          (- next-pos 2))
+                         ((and (>= (1- next-pos) part-start)
+                               (= (aref raw (1- next-pos)) ?\n))
+                          (1- next-pos))
+                         (t next-pos)))
+                       (part (substring raw part-start part-end))
+                       (hdr-sep (or (string-match "\r\n\r\n" part)
+                                    (string-match "\n\n" part)))
+                       (hdr-sep-len (if (and hdr-sep
+                                             (<= (+ hdr-sep 4) (length part))
+                                             (string= (substring part hdr-sep (+ hdr-sep 4)) "\r\n\r\n"))
+                                        4
+                                      2)))
+                  (when hdr-sep
+                    (let* ((hdr-str (substring part 0 hdr-sep))
+                           (payload (substring part (+ hdr-sep hdr-sep-len)))
+                           (disp-name nil)
+                           (disp-filename nil)
+                           (part-ct nil))
+                      (dolist (line (split-string hdr-str "\r?\n" t))
+                        (cond
+                         ((string-match "\\`content-disposition:[ \t]*\\(.*\\)\\'" (downcase line))
+                          (let ((orig-val (substring line (match-beginning 1))))
+                            (when (string-match "name=\"\\([^\"]*\\)\"" orig-val)
+                              (setq disp-name (match-string 1 orig-val)))
+                            (when (string-match "filename=\"\\([^\"]*\\)\"" orig-val)
+                              (setq disp-filename (match-string 1 orig-val)))))
+                         ((string-match "\\`content-type:[ \t]*\\([^; \t\r\n]+\\)" (downcase line))
+                          (setq part-ct (match-string 1 (downcase line))))))
+                      (when disp-name
+                        (if disp-filename
+                            (unless (string-empty-p disp-filename)
+                              (let* ((clean-name (file-name-nondirectory disp-filename))
+                                     (detected (laravel-detect-mime payload clean-name))
+                                     (final-mime (if (and (string= detected "application/octet-stream")
+                                                          part-ct
+                                                          (not (string-prefix-p "image/" part-ct)))
+                                                     part-ct
+                                                   detected))
+                                     (uf (laravel-make-uploaded-file
+                                          :name disp-name
+                                          :filename clean-name
+                                          :mime-type final-mime
+                                          :size (length payload)
+                                          :bytes payload)))
+                                (push (cons disp-name uf) files-alist)))
+                          (setq text-plist
+                                (plist-put text-plist
+                                           (intern (concat ":" disp-name))
+                                           (decode-coding-string payload 'utf-8)))))))
+                  (setq pos next-pos)))))))
+      (cons text-plist (nreverse files-alist)))))
+
 (defun laravel-request-parsed (req)
-  "Return parsed body (plist) for REQ, parsing JSON or form-urlencoded on demand."
+  "Return parsed body (plist) for REQ, parsing JSON, form, or multipart on demand."
   (let ((cached (laravel-request-parsed-body req)))
     (if (not (eq cached :unparsed))
         cached
       (let* ((raw (or (laravel-request-body req) ""))
-             (ct (downcase (or (laravel-request-header "content-type" nil req) "")))
-             (parsed
-              (cond
-               ((string-empty-p (string-trim raw)) nil)
-               ((or (string-match-p "application/json" ct)
-                    (string-match-p "\\`[ \t\n]*[{\\[]" raw))
+             (ct (or (laravel-request-header "content-type" nil req) ""))
+             (ct-low (downcase ct))
+             (parsed nil))
+        (cond
+         ((string-empty-p raw)
+          (when (eq (laravel-request-files req) :unparsed)
+            (setf (laravel-request-files req) nil)))
+         ((string-match-p "multipart/form-data" ct-low)
+          (let ((mp (laravel--parse-multipart raw ct)))
+            (setq parsed (car mp))
+            (setf (laravel-request-files req) (cdr mp))))
+         ((or (string-match-p "application/json" ct-low)
+              (string-match-p "\\`[ \t\n]*[{\\[]" raw))
+          (setq parsed
                 (condition-case nil
                     (json-parse-string raw :object-type 'plist :array-type 'list
                                        :null-object nil :false-object :json-false)
                   (error nil)))
-               ((string-match-p "application/x-www-form-urlencoded" ct)
-                (let (plist)
-                  (dolist (kv (laravel-parse-query-string raw))
-                    (setq plist (plist-put plist (intern (concat ":" (car kv))) (cdr kv))))
-                  plist))
-               (t nil))))
+          (when (eq (laravel-request-files req) :unparsed)
+            (setf (laravel-request-files req) nil)))
+         ((string-match-p "application/x-www-form-urlencoded" ct-low)
+          (dolist (kv (laravel-parse-query-string raw))
+            (setq parsed (plist-put parsed (intern (concat ":" (car kv))) (cdr kv))))
+          (when (eq (laravel-request-files req) :unparsed)
+            (setf (laravel-request-files req) nil)))
+         (t
+          (when (eq (laravel-request-files req) :unparsed)
+            (setf (laravel-request-files req) nil))))
         (setf (laravel-request-parsed-body req) parsed)
         parsed))))
+
+(defun laravel-request-file (name &optional req)
+  "Return `laravel-uploaded-file' for field NAME on REQ, or nil."
+  (let* ((r (laravel-request req))
+         (_ (laravel-request-parsed r))
+         (files (laravel-request-files r))
+         (key (cond
+               ((keywordp name) (substring (symbol-name name) 1))
+               ((symbolp name) (symbol-name name))
+               (t name))))
+    (when (listp files)
+      (cdr (assoc key files)))))
 
 (defun laravel--lookup-plist-or-alist (data key)
   "Look up KEY (symbol, keyword, or string) in plist or alist DATA."
@@ -380,13 +531,19 @@
     ("woff2" . "font/woff2"))
   "MIME type mapping by file extension.")
 
-(defun laravel-serve-static (req &optional public-dir)
-  "Serve a static file from PUBLIC-DIR for GET/HEAD REQ, or return nil."
+(defun laravel-serve-static (req &optional public-dir strip-prefix)
+  "Serve a static file from PUBLIC-DIR for GET/HEAD REQ, or return nil.
+If STRIP-PREFIX is provided, strip it from the request path first."
   (when (memq (laravel-request-method req) '(GET HEAD))
     (let* ((dir (file-name-as-directory
                  (expand-file-name (or public-dir (laravel-path "public")))))
-           (rel (string-remove-prefix "/" (laravel-request-path req))))
-      (when (and (not (string-empty-p rel))
+           (raw-path (laravel-request-path req))
+           (rel (if strip-prefix
+                    (and (string-prefix-p strip-prefix raw-path)
+                         (string-remove-prefix strip-prefix raw-path))
+                  (string-remove-prefix "/" raw-path))))
+      (when (and rel
+                 (not (string-empty-p rel))
                  (not (string-match-p "\\.\\." rel))
                  (file-directory-p dir))
         (let* ((candidate (expand-file-name rel dir))
@@ -455,7 +612,11 @@
                   (when (string= k "content-length")
                     (setq content-length (string-to-number v))))))
             (when (>= (length rest) content-length)
-              (let ((body (decode-coding-string (substring rest 0 content-length) 'utf-8)))
+              (let* ((raw-body (substring rest 0 content-length))
+                     (ct (downcase (or (cdr (assoc "content-type" headers)) "")))
+                     (body (if (string-match-p "multipart/form-data" ct)
+                               raw-body
+                             (decode-coding-string raw-body 'utf-8))))
                 (laravel-make-request
                  :method method
                  :path (if (string-empty-p path) "/" path)

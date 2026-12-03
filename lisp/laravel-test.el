@@ -42,15 +42,17 @@
 (defmacro laravel-deftest (name opts &rest body)
   "Define an ERT feature test NAME with OPTS plist and BODY.
 OPTS supports:
-  :app         Form returning `laravel-app' (or uses test factory)
-  :refresh-db  Non-nil (default t) to run migrations on the test app
-  :seed        Non-nil to run seeders after migrating"
+  :app           Form returning `laravel-app' (or uses test factory)
+  :refresh-db    Non-nil (default t) to run migrations on the test app
+  :seed          Non-nil to run seeders after migrating
+  :fake-storage  Non-nil to isolate storage disks in a temp directory"
   (declare (indent 2) (debug (&define name sexp def-body)))
   (let* ((app-expr (plist-get opts :app))
          (refresh-db (if (plist-member opts :refresh-db)
                          (plist-get opts :refresh-db)
                        t))
-         (seed (plist-get opts :seed)))
+         (seed (plist-get opts :seed))
+         (fake-storage (plist-get opts :fake-storage)))
     `(ert-deftest ,name ()
        (let* ((test-app ,(or app-expr
                              '(if laravel-test-app-factory
@@ -61,10 +63,15 @@ OPTS supports:
          (laravel-with-app test-app
            (unwind-protect
                (progn
+                 ,(when fake-storage
+                    '(laravel-fake-storage test-app))
                  ,(when seed
                     '(dolist (s (laravel-app-seeders test-app))
                        (funcall s test-app)))
                  ,@body)
+             (let ((fake-dir (gethash 'storage (laravel-app-fakes test-app))))
+               (when (and (stringp fake-dir) (file-directory-p fake-dir))
+                 (delete-directory fake-dir t)))
              (laravel-db-close test-app)))))))
 
 ;;; Test Client Requests
@@ -184,6 +191,45 @@ OPTS supports:
   "Send a POST JSON request to URI with BODY."
   (laravel-test-post uri body client '(("Accept" . "application/json")
                                        ("Content-Type" . "application/json"))))
+
+(defun laravel-test-build-multipart (fields files &optional boundary)
+  "Build an RFC 7578 multipart payload from FIELDS and FILES.
+FIELDS is an alist of `(NAME . VALUE)'.  FILES is a list of plists
+`(:name FIELD :filename NAME :mime TYPE :bytes BYTES)'.
+Returns `(WIRE-BYTES . CONTENT-TYPE-HEADER)'."
+  (let* ((b (or boundary (concat "----laravelElisp" (laravel-random-hex 8))))
+         (chunks nil))
+    (dolist (kv fields)
+      (let* ((k (if (symbolp (car kv)) (symbol-name (car kv)) (car kv)))
+             (v (encode-coding-string (format "%s" (or (cdr kv) "")) 'utf-8)))
+        (push (encode-coding-string
+               (format "--%s\r\nContent-Disposition: form-data; name=\"%s\"\r\n\r\n" b k)
+               'utf-8)
+              chunks)
+        (push v chunks)
+        (push "\r\n" chunks)))
+    (dolist (f files)
+      (let* ((fname (plist-get f :name))
+             (filename (plist-get f :filename))
+             (mime (or (plist-get f :mime) "application/octet-stream"))
+             (raw (or (plist-get f :bytes) ""))
+             (bytes (if (multibyte-string-p raw) (encode-coding-string raw 'utf-8) raw)))
+        (push (encode-coding-string
+               (format "--%s\r\nContent-Disposition: form-data; name=\"%s\"; filename=\"%s\"\r\nContent-Type: %s\r\n\r\n"
+                       b fname filename mime)
+               'utf-8)
+              chunks)
+        (push bytes chunks)
+        (push "\r\n" chunks)))
+    (push (encode-coding-string (format "--%s--\r\n" b) 'utf-8) chunks)
+    (cons (apply #'concat (nreverse chunks))
+          (format "multipart/form-data; boundary=%s" b))))
+
+(defun laravel-test-post-multipart (uri fields files &optional client headers)
+  "Send a POST `multipart/form-data' request to URI with FIELDS and FILES."
+  (let* ((built (laravel-test-build-multipart fields files))
+         (all-hdrs (append headers (list (cons "Content-Type" (cdr built))))))
+    (laravel-test-post uri (car built) client all-hdrs)))
 
 ;;; Fluent Assertions
 
