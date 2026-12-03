@@ -13,13 +13,6 @@
 
 (require 'laravel-test)
 
-(defun bbs-test-app ()
-  "Create an isolated in-memory BBS app for testing."
-  (bbs-app-configure
-   :env "testing"
-   :key "base64:dGVzdC1zZWNyZXQta2V5LWZvci1sYXJhdmVsLWVsaXNw"
-   :db-database ":memory:"))
-
 (laravel-deftest bbs-board-slug-routing-trip-and-anchor-escaping (:app (bbs-test-app) :seed t)
   ;; Board index renders seeded boards
   (thread-first (laravel-test-get "/")

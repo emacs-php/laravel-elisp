@@ -2,12 +2,7 @@
 
 ;;; Code:
 
-(require 'laravel-core)
-(require 'laravel-http)
-(require 'laravel-middleware)
-(require 'laravel-db)
-(require 'laravel-model)
-(require 'laravel-view)
+(require 'laravel)
 
 (defconst chat--css
   "body{font-family:system-ui,-apple-system,sans-serif;max-width:920px;margin:1.5rem auto;padding:0 1rem;background:#f4f5f7;color:#1f2937}
@@ -123,72 +118,73 @@ button{padding:.55rem .95rem;border:0;border-radius:6px;background:#2563eb;color
 })();
 " room-slug csrf-token))
 
-(defun chat-rooms-index (req)
+(laravel-defhandler chat-rooms-index (req)
   "List available chat rooms."
   (let ((rooms (laravel-get (laravel-order-by (room-query) 'id 'asc))))
-    (if (laravel-request-wants-json-p req)
-        (laravel-response-json (list :rooms rooms))
-      (laravel-response-html
-       (laravel-html
-        (raw "<!doctype html>")
-        (html :lang "ja"
-              (head
-               (meta :charset "utf-8")
-               (title "Laravel-Elisp WebSocket Chat")
-               (style (raw chat--css)))
-              (body
-               (h1 "Laravel-Elisp Real-time Chat")
-               (div :class "card"
-                    (h2 "Chat Rooms")
-                    (ul
-                     (each (r rooms)
-                       (li
-                        (a :href (format "/rooms/%s" (plist-get r :slug))
-                           (plist-get r :name))
-                        " — "
-                        (or (plist-get r :description) ""))))))))))))
+    (laravel-respond
+      :req req
+      :json (list :rooms rooms)
+      :html (laravel-html
+             (raw "<!doctype html>")
+             (html :lang "ja"
+                   (head
+                    (meta :charset "utf-8")
+                    (title "Laravel-Elisp WebSocket Chat")
+                    (style (raw chat--css)))
+                   (body
+                    (h1 "Laravel-Elisp Real-time Chat")
+                    (div :class "card"
+                         (h2 "Chat Rooms")
+                         (ul
+                          (each (r rooms)
+                            (let-plist (slug name (description "")) r
+                              (li (a :href (format "/rooms/%s" slug) name)
+                                  " — "
+                                  description)))))))))))
 
-(defun chat-rooms-show (req)
+(laravel-defhandler chat-rooms-show (req)
   "Show chat room, message history, and live WebSocket chat client."
-  (let* ((room (laravel-from-route 'room 'room req))
-         (messages (laravel-get
-                    (laravel-order-by
-                     (laravel-where (message-query) 'room_id (plist-get room :id))
-                     'id 'asc))))
-    (if (laravel-request-wants-json-p req)
-        (laravel-response-json (list :room room :messages messages))
-      (let ((tok (laravel-csrf-token req)))
-        (laravel-response-html
-         (laravel-html
-          (raw "<!doctype html>")
-          (html :lang "ja"
-                (head
-                 (meta :charset "utf-8")
-                 (title (format "%s - Laravel-Elisp Chat" (plist-get room :name)))
-                 (style (raw chat--css)))
-                (body
-                 (p (a :href "/" "← Rooms"))
-                 (h1 (plist-get room :name))
-                 (div :id "ws-status" :class "status" "Connecting WebSocket...")
-                 (div :class "layout"
-                      (div :class "card"
-                           (div :id "messages"
-                                (each (m messages)
-                                  (div :class "msg"
-                                       (span :class "msg-sender" (plist-get m :sender))
-                                       (span :class "msg-time" (or (plist-get m :created_at) ""))
-                                       (div (plist-get m :body)))))
-                           (div :id "typing" :class "typing")
-                           (form :id "chat-form" :class "row"
-                                 (input :type "text" :id "sender" :value "EmacsUser"
-                                        :placeholder "Name" :style "width:130px")
-                                 (input :type "text" :id "body" :placeholder "Type a message..."
-                                        :style "flex:1")
-                                 (button :type "submit" "Send")))
-                      (div :class "card"
-                           (h3 :style "margin-top:0" "Online")
-                           (ul :id "members" :style "padding-left:1.1rem")))
-                 (script (raw (chat--client-script (plist-get room :slug) tok)))))))))))
+  (:route-models ((room room)))
+  (let ((messages (laravel-get
+                   (laravel-order-by
+                    (laravel-where (message-query) 'room_id (plist-get room :id))
+                    'id 'asc))))
+    (laravel-respond
+      :req req
+      :json (list :room room :messages messages)
+      :html (laravel-let-plist (slug name) room
+              (let ((tok (laravel-csrf-token req)))
+                (laravel-html
+                 (raw "<!doctype html>")
+                 (html :lang "ja"
+                       (head
+                        (meta :charset "utf-8")
+                        (title (format "%s - Laravel-Elisp Chat" name))
+                        (style (raw chat--css)))
+                       (body
+                        (p (a :href "/" "← Rooms"))
+                        (h1 name)
+                        (div :id "ws-status" :class "status" "Connecting WebSocket...")
+                        (div :class "layout"
+                             (div :class "card"
+                                  (div :id "messages"
+                                       (each (m messages)
+                                         (let-plist (sender (created-at "") body) m
+                                           (div :class "msg"
+                                                (span :class "msg-sender" sender)
+                                                (span :class "msg-time" created-at)
+                                                (div body)))))
+                                  (div :id "typing" :class "typing")
+                                  (form :id "chat-form" :class "row"
+                                        (input :type "text" :id "sender" :value "EmacsUser"
+                                               :placeholder "Name" :style "width:130px")
+                                        (input :type "text" :id "body" :placeholder "Type a message..."
+                                               :style "flex:1")
+                                        (button :type "submit" "Send")))
+                             (div :class "card"
+                                  (h3 :style "margin-top:0" "Online")
+                                  (ul :id "members" :style "padding-left:1.1rem")))
+                        (script (raw (chat--client-script slug tok)))))))))))
 
 (provide 'chat-handler-rooms)
 ;;; rooms.el ends here

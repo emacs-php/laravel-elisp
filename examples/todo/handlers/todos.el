@@ -4,14 +4,7 @@
 
 (require 'cl-lib)
 (require 'subr-x)
-(require 'laravel-core)
-(require 'laravel-http)
-(require 'laravel-middleware)
-(require 'laravel-validation)
-(require 'laravel-db)
-(require 'laravel-model)
-(require 'laravel-routing)
-(require 'laravel-view)
+(require 'laravel)
 
 (defconst todo--page-css
   "body{font-family:system-ui,-apple-system,sans-serif;max-width:720px;margin:2rem auto;padding:0 1rem;background:#f7f7f9;color:#222}
@@ -37,31 +30,28 @@ button.danger{background:#dc2626}
 
 (defun todo--render-item-row (item)
   "Render a single TODO ITEM row with toggle and delete forms."
-  (let* ((id (plist-get item :id))
-         (title (plist-get item :title))
-         (notes (plist-get item :notes))
-         (prio (or (plist-get item :priority) "medium"))
-         (done-p (= (or (plist-get item :completed) 0) 1))
-         (complete-url (format "/todos/%d/complete" id))
-         (delete-url (format "/todos/%d" id)))
-    (laravel-html
-     (div :class "todo-item"
-          (div
-           (span :class (if done-p "done-title" "") title)
-           " "
-           (span :class (format "badge badge-%s" prio) prio)
-           (when (and notes (not (string-empty-p notes)))
-             (div :style "font-size:.85rem;color:#666" notes)))
-          (div :class "row"
-               (form :method "POST" :action complete-url :style "margin:0"
-                     (csrf)
-                     (method (if done-p "DELETE" "PUT"))
-                     (button :type "submit" :class (if done-p "secondary" "")
-                             (if done-p "Reopen" "Done")))
-               (form :method "POST" :action delete-url :style "margin:0"
-                     (csrf)
-                     (method "DELETE")
-                     (button :type "submit" :class "danger" "Delete")))))))
+  (laravel-let-plist (id title notes (prio :priority "medium") (completed 0)) item
+    (let ((done-p (= completed 1))
+          (complete-url (format "/todos/%d/complete" id))
+          (delete-url (format "/todos/%d" id)))
+      (laravel-html
+       (div :class "todo-item"
+            (div
+             (span :class (if done-p "done-title" "") title)
+             " "
+             (span :class (format "badge badge-%s" prio) prio)
+             (when (laravel-non-blank notes)
+               (div :style "font-size:.85rem;color:#666" notes)))
+            (div :class "row"
+                 (form :method "POST" :action complete-url :style "margin:0"
+                       (csrf)
+                       (method (if done-p "DELETE" "PUT"))
+                       (button :type "submit" :class (if done-p "secondary" "")
+                               (if done-p "Reopen" "Done")))
+                 (form :method "POST" :action delete-url :style "margin:0"
+                       (csrf)
+                       (method "DELETE")
+                       (button :type "submit" :class "danger" "Delete"))))))))
 
 (defun todo--render-page (items filter query active-count)
   "Render the full TODO list HTML page using `laravel-html'."
@@ -112,7 +102,7 @@ button.danger{background:#dc2626}
                    (each (it items)
                      (raw (todo--render-item-row it))))))))))
 
-(defun todo-todos-index (req)
+(laravel-defhandler todo-todos-index (req)
   "List TODO items filtered by `?filter=all|active|completed' and `?q='."
   (let* ((filter (or (laravel-request-query-param "filter" nil req) "all"))
          (q (string-trim (or (laravel-request-query-param "q" "" req) "")))
@@ -124,58 +114,54 @@ button.danger{background:#dc2626}
       (setq qb (laravel-where qb 'title 'like (format "%%%s%%" q))))
     (let ((items (laravel-get (laravel-order-by (laravel-latest qb 'created_at) 'id 'desc)))
           (active-count (laravel-count (laravel-scope (todo-query) 'pending))))
-      (if (laravel-request-wants-json-p req)
-          (laravel-response-json (list :todos items :active_count active-count))
-        (laravel-response-html (todo--render-page items filter q active-count))))))
+      (laravel-respond
+        :req req
+        :json (list :todos items :active_count active-count)
+        :html (todo--render-page items filter q active-count)))))
 
-(defun todo-todos-show (req)
+(laravel-defhandler todo-todos-show (req)
   "Show a single TODO item as JSON."
-  (let ((item (laravel-from-route 'todo 'todo req)))
-    (laravel-response-json (list :todo item))))
+  (:route-models ((item todo :param todo)))
+  (laravel-response-json (list :todo item)))
 
-(defun todo-todos-store (req)
+(laravel-defhandler todo-todos-store (req)
   "Validate and store a new TODO item."
-  (let* ((input (laravel-validate req
-                  '((title :required :string (:max 255))
-                    (notes :nullable :string (:max 1000))
-                    (priority :nullable :string (:in "low" "medium" "high")))))
-         (item (todo-create
-                (list :title (string-trim (plist-get input :title))
-                      :notes (plist-get input :notes)
-                      :priority (or (plist-get input :priority) "medium")))))
-    (if (laravel-request-wants-json-p req)
-        (laravel-response-json (list :todo item) 201)
-      (laravel-session-flash :status "Task added!" req)
-      (laravel-redirect-route 'todos.index))))
+  (:validate ((title :required :string :trim (:max 255))
+              (notes :nullable :string (:max 1000))
+              (priority :nullable :string (:default "medium") (:in "low" "medium" "high")))
+   :bind (title notes priority))
+  (let ((item (todo-create (list :title title :notes notes :priority priority))))
+    (laravel-respond-created (list :todo item)
+                             :req req
+                             :route 'todos.index
+                             :flash "Task added!")))
 
-(defun todo-todos-update (req)
+(laravel-defhandler todo-todos-update (req)
   "Validate and update an existing TODO item."
-  (let* ((item (laravel-from-route 'todo 'todo req))
-         (input (laravel-validate req
-                  '((title :required :string (:max 255))
-                    (notes :nullable :string (:max 1000))
-                    (priority :nullable :string (:in "low" "medium" "high"))
-                    (completed :nullable :boolean))))
-         (attrs (list :title (string-trim (plist-get input :title))
-                      :notes (plist-get input :notes)
-                      :priority (or (plist-get input :priority)
-                                    (plist-get item :priority)))))
+  (:route-models ((item todo :param todo))
+   :validate ((title :required :string :trim (:max 255))
+              (notes :nullable :string (:max 1000))
+              (priority :nullable :string (:in "low" "medium" "high"))
+              (completed :nullable :boolean))
+   :bind (title notes priority))
+  (let ((attrs (list :title title
+                     :notes notes
+                     :priority (or priority (plist-get item :priority)))))
     (when (plist-member input :completed)
       (setq attrs (plist-put attrs :completed (if (plist-get input :completed) 1 0))))
     (let ((updated (todo-update item attrs)))
-      (if (laravel-request-wants-json-p req)
-          (laravel-response-json (list :todo updated))
-        (laravel-session-flash :status "Task updated!" req)
-        (laravel-redirect-route 'todos.index)))))
+      (laravel-respond-updated (list :todo updated)
+                               :req req
+                               :route 'todos.index
+                               :flash "Task updated!"))))
 
-(defun todo-todos-destroy (req)
+(laravel-defhandler todo-todos-destroy (req)
   "Delete a TODO item."
-  (let ((item (laravel-from-route 'todo 'todo req)))
-    (todo-delete item)
-    (if (laravel-request-wants-json-p req)
-        (laravel-make-response :status 204 :body "")
-      (laravel-session-flash :status "Task deleted." req)
-      (laravel-redirect-route 'todos.index))))
+  (:route-models ((item todo :param todo)))
+  (todo-delete item)
+  (laravel-respond-deleted :req req
+                           :route 'todos.index
+                           :flash "Task deleted."))
 
 (provide 'todo-handler-todos)
 ;;; todos.el ends here

@@ -14,10 +14,6 @@
 
 (require 'laravel-test)
 
-(defun chat-test-app ()
-  "Create an isolated in-memory chat app for testing."
-  (chat-app-configure :env "testing" :db-database ":memory:"))
-
 ;;; Feature tests (with broadcast fake)
 
 (laravel-deftest chat-renders-room-and-broadcasts-messages (:app (chat-test-app) :seed t)

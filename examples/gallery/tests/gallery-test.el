@@ -26,10 +26,6 @@
            #x44 #xae #x42 #x60 #x82))
   "Valid 1x1 binary PNG bytes (contains 0x00, 0x89, 0xff, CRLF).")
 
-(defun gallery-test-app ()
-  "Create an isolated in-memory gallery app for testing."
-  (gallery-app-configure :env "testing" :db-database ":memory:"))
-
 (laravel-deftest gallery-renders-seeded-board-and-serves-public-storage
   (:app (gallery-test-app) :fake-storage t :seed t)
   (thread-first (laravel-test-get "/")

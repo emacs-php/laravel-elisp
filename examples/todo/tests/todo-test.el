@@ -13,10 +13,6 @@
 
 (require 'laravel-test)
 
-(defun todo-test-app ()
-  "Create an isolated in-memory TODO app for testing."
-  (todo-app-configure :env "testing" :db-database ":memory:"))
-
 (laravel-deftest todo-renders-seeded-tasks-and-filters (:app (todo-test-app) :seed t)
   (thread-first (laravel-test-get "/")
                 (laravel-assert-ok)

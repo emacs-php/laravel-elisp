@@ -4,34 +4,22 @@
 
 (require 'laravel-db)
 
-(defun chat-migrations ()
-  "Return ordered migrations for the chat application."
-  (list
-   (laravel-migration-entry
-    "0001_01_01_000000_create_rooms_table"
-    (lambda ()
-      (laravel-schema-create 'rooms
-        (lambda (table)
-          (laravel-bp-id table)
-          (laravel-bp-string table 'slug :unique t)
-          (laravel-bp-string table 'name)
-          (laravel-bp-string table 'description :nullable t)
-          (laravel-bp-timestamps table))))
-    (lambda ()
-      (laravel-schema-drop-if-exists 'rooms)))
+(laravel-defmigrations chat-migrations
+  ("0001_01_01_000000_create_rooms_table"
+   (create-table rooms
+     (id)
+     (string slug :unique t)
+     (string name)
+     (string description :nullable t)
+     (timestamps)))
 
-   (laravel-migration-entry
-    "0001_01_01_000001_create_messages_table"
-    (lambda ()
-      (laravel-schema-create 'messages
-        (lambda (table)
-          (laravel-bp-id table)
-          (laravel-bp-foreign-id table 'room_id)
-          (laravel-bp-string table 'sender)
-          (laravel-bp-text table 'body)
-          (laravel-bp-timestamps table))))
-    (lambda ()
-      (laravel-schema-drop-if-exists 'messages)))))
+  ("0001_01_01_000001_create_messages_table"
+   (create-table messages
+     (id)
+     (foreign-id room_id :references (rooms id) :cascade-on-delete t)
+     (string sender)
+     (text body)
+     (timestamps))))
 
 (provide 'chat-migrations)
 ;;; migrations.el ends here

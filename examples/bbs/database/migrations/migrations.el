@@ -4,54 +4,37 @@
 
 (require 'laravel-db)
 
-(defun bbs-migrations ()
-  "Return ordered migrations for the BBS application."
-  (list
-   (laravel-migration-entry
-    "0001_01_01_000000_create_boards_table"
-    (lambda ()
-      (laravel-schema-create 'boards
-        (lambda (table)
-          (laravel-bp-id table)
-          (laravel-bp-string table 'slug :unique t)
-          (laravel-bp-string table 'name)
-          (laravel-bp-string table 'description :nullable t)
-          (laravel-bp-string table 'default_name :default "名無しさん@お腹いっぱい。")
-          (laravel-bp-timestamps table))))
-    (lambda ()
-      (laravel-schema-drop-if-exists 'boards)))
+(laravel-defmigrations bbs-migrations
+  ("0001_01_01_000000_create_boards_table"
+   (create-table boards
+     (id)
+     (string slug :unique t)
+     (string name)
+     (string description :nullable t)
+     (string default_name :default "名無しさん@お腹いっぱい。")
+     (timestamps)))
 
-   (laravel-migration-entry
-    "0001_01_01_000001_create_threads_table"
-    (lambda ()
-      (laravel-schema-create 'threads
-        (lambda (table)
-          (laravel-bp-id table)
-          (laravel-bp-foreign-id table 'board_id)
-          (laravel-bp-string table 'title)
-          (laravel-bp-integer table 'res_count :default 1)
-          (laravel-bp-timestamp table 'bumped_at)
-          (laravel-bp-boolean table 'locked :default 0)
-          (laravel-bp-timestamps table))))
-    (lambda ()
-      (laravel-schema-drop-if-exists 'threads)))
+  ("0001_01_01_000001_create_threads_table"
+   (create-table threads
+     (id)
+     (foreign-id board_id :references (boards id) :cascade-on-delete t)
+     (string title)
+     (integer res_count :default 1)
+     (timestamp bumped_at)
+     (boolean locked :default 0)
+     (timestamps)))
 
-   (laravel-migration-entry
-    "0001_01_01_000002_create_bbs_posts_table"
-    (lambda ()
-      (laravel-schema-create 'bbs_posts
-        (lambda (table)
-          (laravel-bp-id table)
-          (laravel-bp-foreign-id table 'thread_id)
-          (laravel-bp-integer table 'res_number)
-          (laravel-bp-string table 'name)
-          (laravel-bp-string table 'trip :nullable t)
-          (laravel-bp-string table 'email :nullable t)
-          (laravel-bp-string table 'author_id)
-          (laravel-bp-text table 'body)
-          (laravel-bp-timestamps table))))
-    (lambda ()
-      (laravel-schema-drop-if-exists 'bbs_posts)))))
+  ("0001_01_01_000002_create_bbs_posts_table"
+   (create-table bbs_posts
+     (id)
+     (foreign-id thread_id :references (threads id) :cascade-on-delete t)
+     (integer res_number)
+     (string name)
+     (string trip :nullable t)
+     (string email :nullable t)
+     (string author_id)
+     (text body)
+     (timestamps))))
 
 (provide 'bbs-migrations)
 ;;; migrations.el ends here
