@@ -79,6 +79,8 @@
   "Compile S-expression HTML FORM into an expression returning safe HTML."
   (pcase form
     (`(raw ,expr) `(laravel-html-raw ,expr))
+    (`(csrf) `(laravel-html-raw (laravel-csrf-field)))
+    (`(method ,m) `(laravel-html-raw (laravel-method-field ,m)))
     (`(when ,cond . ,body)
      `(when ,cond (list ,@(mapcar #'laravel--expand-sexp-html body))))
     (`(unless ,cond . ,body)
@@ -86,7 +88,13 @@
     (`(if ,cond ,then . ,else)
      `(if ,cond
           ,(laravel--expand-sexp-html then)
-        ,(when else (list 'list (mapcar #'laravel--expand-sexp-html else)))))
+        ,(when else `(list ,@(mapcar #'laravel--expand-sexp-html else)))))
+    (`(let ,bindings . ,body)
+     `(let ,bindings (list ,@(mapcar #'laravel--expand-sexp-html body))))
+    (`(let* ,bindings . ,body)
+     `(let* ,bindings (list ,@(mapcar #'laravel--expand-sexp-html body))))
+    (`(progn . ,body)
+     `(list ,@(mapcar #'laravel--expand-sexp-html body)))
     (`(each (,var ,seq) . ,body)
      `(mapcar (lambda (,var)
                 (list ,@(mapcar #'laravel--expand-sexp-html body)))
@@ -103,6 +111,17 @@
            `(list ',tag ,@(nreverse compiled-args)))
        form))
     (_ form)))
+
+(defun laravel-csrf-field ()
+  "Return a hidden HTML input containing the active CSRF token."
+  (let ((tok (if (fboundp 'laravel-csrf-token) (laravel-csrf-token) "")))
+    (format "<input type=\"hidden\" name=\"_token\" value=\"%s\">"
+            (laravel-html-escape tok))))
+
+(defun laravel-method-field (method)
+  "Return a hidden HTML input spoofing HTTP METHOD (e.g. PUT or DELETE)."
+  (format "<input type=\"hidden\" name=\"_method\" value=\"%s\">"
+          (laravel-html-escape (upcase (format "%s" method)))))
 
 (defmacro laravel-html (&rest forms)
   "Render S-expression HTML FORMS into an auto-escaped HTML string.
