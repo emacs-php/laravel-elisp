@@ -170,7 +170,13 @@ Options:
              (group (laravel-route-group route))
              (group-mw (cdr (assq group (laravel-app-middleware-groups app))))
              (route-mw (laravel-route-middleware route))
-             (all-mw (append group-mw route-mw))
+             (combined-mw (append group-mw route-mw))
+             (all-mw (if (memq 'laravel-session-middleware combined-mw)
+                         (cl-loop for mw in combined-mw
+                                  collect mw
+                                  when (eq mw 'laravel-session-middleware)
+                                  collect 'laravel-error-handler-middleware)
+                       combined-mw))
              (handler (laravel-route-handler route)))
         (setf (laravel-request-route req) route
               (laravel-request-route-params req) params)

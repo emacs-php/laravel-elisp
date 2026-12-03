@@ -158,6 +158,19 @@
         (gethash key flash default)
       default)))
 
+(defun laravel-old (field &optional default req)
+  "Return flashed old input for FIELD from a failed validation redirect."
+  (let ((old (laravel-session-get-flash :_old_input nil req)))
+    (if old
+        (or (laravel--lookup-plist-or-alist old field) default)
+      default)))
+
+(defun laravel-validation-error-for (field &optional req)
+  "Return the first validation error message for FIELD, or nil."
+  (let* ((errors (laravel-session-get-flash :errors nil req))
+         (msgs (and errors (laravel--lookup-plist-or-alist errors field))))
+    (if (listp msgs) (car msgs) msgs)))
+
 (defun laravel-csrf-token (&optional req)
   "Return (or generate) the CSRF token for the active session."
   (let* ((r (or req laravel-current-request))
@@ -288,6 +301,16 @@ Optional KEY-FN computes the limiter key from REQ."
                   :errors errors-alist)
             422)
          (laravel-session-flash :errors errors-alist req)
+         (let* ((parsed (laravel-request-parsed req))
+                (safe-old nil)
+                (cur parsed))
+           (while cur
+             (let ((k (car cur))
+                   (v (cadr cur)))
+               (unless (memq k '(:password :password_confirmation :_token :_method))
+                 (setq safe-old (plist-put safe-old k v))))
+             (setq cur (cddr cur)))
+           (laravel-session-flash :_old_input safe-old req))
          (laravel-redirect-back "/"))))
     (laravel-http-error
      (let* ((data (cdr err))
