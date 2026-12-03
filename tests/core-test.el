@@ -114,5 +114,14 @@
       (should (equal (laravel-schedule-run) '(heartbeat)))
       (should (= ticks 2)))))
 
+(ert-deftest test-aes-256-gcm-encryption ()
+  (let ((app (laravel-configure :key "base64:dGVzdC1zZWNyZXQta2V5LWZvci1sYXJhdmVsLWVsaXNw")))
+    (laravel-with-app app
+      (let* ((ct (laravel-encrypt-string "sensitive-api-token"))
+             (pt (laravel-decrypt-string ct)))
+        (should (equal pt "sensitive-api-token"))
+        (should-not (string-match-p "sensitive-api-token" ct))
+        (should-error (laravel-decrypt-string (concat ct "x")) :type 'laravel-error)))))
+
 (provide 'core-test)
 ;;; core-test.el ends here

@@ -1,4 +1,4 @@
-;;; laravel-crypt.el --- Hashing, HMAC signing, and tokens -*- lexical-binding: t; -*-
+;;; laravel-crypt.el --- Hashing, encryption, HMAC signing, and tokens -*- lexical-binding: t; -*-
 
 ;; Copyright (C) 2026  Friends of Emacs-PHP development
 ;; SPDX-License-Identifier: MIT
@@ -7,12 +7,14 @@
 
 ;; Provides cryptographic utilities built on Emacs's native GnuTLS and
 ;; secure-hash primitives: salted iterated password hashing, constant-time
-;; comparison, HMAC-SHA256 signing/verification, and random token generation.
+;; comparison, AES-256-GCM authenticated encryption, HMAC-SHA256 signing,
+;; and random token generation.
 
 ;;; Code:
 
 (require 'cl-lib)
 (require 'gnutls)
+(require 'json)
 (require 'laravel-core)
 
 (defun laravel-random-bytes (n)
@@ -21,7 +23,9 @@
         (with-temp-buffer
           (set-buffer-multibyte nil)
           (let ((coding-system-for-read 'binary))
-            (when (and (zerop (call-process "head" nil t nil "-c" (number-to-string n) "/dev/urandom"))
+            (when (and (zerop (call-process "head" nil t nil
+                                            "-c" (number-to-string n)
+                                            "/dev/urandom"))
                        (= (buffer-size) n))
               (buffer-string)))))
       (let ((out (make-string n 0)))
@@ -71,6 +75,50 @@
           (error k))
       k)))
 
+(defun laravel--app-cipher-key (&optional app)
+  "Derive a 32-byte unibyte AES-256 key from APP's secret."
+  (gnutls-hash-digest 'SHA256
+                      (encode-coding-string (laravel--app-secret app) 'utf-8)))
+
+(defun laravel-encrypt-string (plaintext &optional app)
+  "Encrypt PLAINTEXT with AES-256-GCM using APP's key.
+Returns a base64-encoded JSON envelope."
+  (let* ((key (laravel--app-cipher-key app))
+         (iv (laravel-random-bytes 12))
+         (pt-bytes (encode-coding-string plaintext 'utf-8))
+         (enc (gnutls-symmetric-encrypt
+               'AES-256-GCM
+               (copy-sequence key)
+               (copy-sequence iv)
+               pt-bytes))
+         (ct (car enc))
+         (envelope (json-serialize
+                    `((iv . ,(base64-encode-string iv t))
+                      (value . ,(base64-encode-string ct t))
+                      (cipher . "AES-256-GCM")))))
+    (base64-encode-string (encode-coding-string envelope 'utf-8) t)))
+
+(defun laravel-decrypt-string (payload &optional app)
+  "Decrypt PAYLOAD produced by `laravel-encrypt-string' using APP's key."
+  (condition-case err
+      (let* ((json-str (decode-coding-string (base64-decode-string payload) 'utf-8))
+             (parsed (json-parse-string json-str :object-type 'plist))
+             (iv (base64-decode-string (plist-get parsed :iv)))
+             (ct (base64-decode-string (plist-get parsed :value)))
+             (cipher (plist-get parsed :cipher))
+             (key (laravel--app-cipher-key app)))
+        (unless (string= cipher "AES-256-GCM")
+          (signal 'laravel-error (list (format "Unsupported cipher: %s" cipher))))
+        (let ((dec (gnutls-symmetric-decrypt
+                    'AES-256-GCM
+                    (copy-sequence key)
+                    (copy-sequence iv)
+                    ct)))
+          (decode-coding-string (car dec) 'utf-8)))
+    (error
+     (signal 'laravel-error (list (format "Unable to decrypt payload: %s"
+                                          (error-message-string err)))))))
+
 (defun laravel-sign (payload &optional app)
   "Sign PAYLOAD string with APP's key and return `base64.hmac'."
   (let* ((b64 (base64-encode-string (encode-coding-string payload 'utf-8) t))
@@ -78,7 +126,7 @@
     (concat b64 "." sig)))
 
 (defun laravel-verify (signed &optional app)
-  "Verify SIGNED token and return original payload string, or nil if invalid."
+  "Verify SIGNED token and return original payload, or nil if invalid."
   (when (and (stringp signed)
              (string-match "\\`\\([^.]+\\)\\.\\([0-9a-f]+\\)\\'" signed))
     (let* ((b64 (match-string 1 signed))
