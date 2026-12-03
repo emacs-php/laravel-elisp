@@ -4,6 +4,8 @@ storage/database/*.sqlite
 storage/database/*.sqlite-*
 examples/*/storage/database/*.sqlite
 examples/*/storage/database/*.sqlite-*
+examples/*/storage/app/public/uploads/*
+examples/*/storage/app/private/*
 storage/logs/*.log
 storage/framework/sessions/*
 !storage/framework/sessions/.gitignore
