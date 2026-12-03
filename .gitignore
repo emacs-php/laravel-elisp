@@ -1,0 +1,8 @@
+.eask/
+*.elc
+storage/database/*.sqlite
+storage/database/*.sqlite-*
+storage/logs/*.log
+storage/framework/sessions/*
+!storage/framework/sessions/.gitignore
+.env

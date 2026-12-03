@@ -1,0 +1,400 @@
+;;; laravel-model.el --- Eloquent-style models, relationships, and factories -*- lexical-binding: t; -*-
+
+;; Copyright (C) 2026  Friends of Emacs-PHP development
+;; SPDX-License-Identifier: MIT
+
+;;; Commentary:
+
+;; Provides `laravel-defmodel' for declaring models with table/column
+;; conventions, timestamps, hidden serialization fields, eager-loaded
+;; relationships (`has-many', `belongs-to', `has-one'), route model binding,
+;; and `laravel-deffactory' / `laravel-factory' for test data generation.
+
+;;; Code:
+
+(require 'cl-lib)
+(require 'subr-x)
+(require 'laravel-core)
+(require 'laravel-http)
+(require 'laravel-db)
+
+(cl-defstruct (laravel-model-meta
+               (:constructor laravel--make-model-meta)
+               (:copier nil))
+  "Metadata descriptor for a model declared with `laravel-defmodel'."
+  (name nil)
+  (table nil)
+  (primary-key 'id)
+  (route-key 'id)
+  (timestamps t)
+  (hidden nil)
+  (fillable nil)
+  (casts nil)
+  (relations nil))
+
+(defvar laravel--registered-models (make-hash-table :test 'eq)
+  "Global registry of `laravel-model-meta' definitions.")
+
+(defvar laravel--registered-factories (make-hash-table :test 'eq)
+  "Global registry of factory definitions.")
+
+(defun laravel--get-model-meta (model-sym)
+  "Look up `laravel-model-meta' for MODEL-SYM on current app or global registry."
+  (or (and laravel-current-app
+           (gethash model-sym (laravel-app-models laravel-current-app)))
+      (gethash model-sym laravel--registered-models)
+      (signal 'laravel-error (list (format "Unknown Laravel model: %S" model-sym)))))
+
+(defun laravel--kw-for-col (col)
+  "Convert column symbol COL to snake_case keyword (e.g. `user-id' -> `:user_id')."
+  (intern (concat ":" (laravel--quote-ident col))))
+
+(defun laravel--normalize-attrs (attrs)
+  "Normalize ATTRS plist keys from kebab-case to snake_case keywords."
+  (let (out
+        (cur attrs))
+    (while cur
+      (let* ((k (car cur))
+             (v (cadr cur))
+             (nk (laravel--kw-for-col k)))
+        (setq out (plist-put out nk v)))
+      (setq cur (cddr cur)))
+    out))
+
+(defun laravel--strip-internal (record)
+  "Return a clean plist copy of RECORD without `:_model' or hidden attributes."
+  (let* ((model-sym (plist-get record :_model))
+         (meta (and model-sym (ignore-errors (laravel--get-model-meta model-sym))))
+         (hidden-kws (and meta (mapcar #'laravel--kw-for-col (laravel-model-meta-hidden meta))))
+         (out nil)
+         (cur record))
+    (while cur
+      (let ((k (car cur))
+            (v (cadr cur)))
+        (unless (or (eq k :_model) (memq k hidden-kws))
+          (setq out (plist-put out k (laravel-model-serialize v)))))
+      (setq cur (cddr cur)))
+    out))
+
+(defun laravel-model-serialize (record-or-list)
+  "Serialize model RECORD-OR-LIST stripping hidden and internal keys."
+  (cond
+   ((null record-or-list) nil)
+   ((and (listp record-or-list) (keywordp (car record-or-list)))
+    (laravel--strip-internal record-or-list))
+   ((listp record-or-list)
+    (mapcar #'laravel-model-serialize record-or-list))
+   (t record-or-list)))
+
+(defmacro laravel-defmodel (name &rest opts)
+  "Declare an Eloquent-style model NAME with keyword OPTS.
+Supported options: `:table', `:primary-key', `:route-key', `:timestamps',
+`:hidden', `:fillable', `:relations'.
+Generates idiomatic helpers `<name>-query', `<name>-find', `<name>-find-or-fail',
+`<name>-all', `<name>-create', `<name>-update', `<name>-delete', `<name>-save'."
+  (declare (indent 1))
+  (let* ((table (or (plist-get opts :table)
+                    (laravel-pluralize (laravel-symbol-to-snake name))))
+         (pk (or (plist-get opts :primary-key) 'id))
+         (rk (or (plist-get opts :route-key) pk))
+         (ts (if (plist-member opts :timestamps) (plist-get opts :timestamps) t))
+         (hidden (plist-get opts :hidden))
+         (fillable (plist-get opts :fillable))
+         (relations (plist-get opts :relations))
+         (s (symbol-name name)))
+    `(progn
+       (puthash ',name
+                (laravel--make-model-meta
+                 :name ',name
+                 :table ,table
+                 :primary-key ',pk
+                 :route-key ',rk
+                 :timestamps ,ts
+                 :hidden ,hidden
+                 :fillable ,fillable
+                 :relations ,relations)
+                laravel--registered-models)
+       (defun ,(intern (format "%s-query" s)) ()
+         ,(format "Start a query builder for `%s' records." s)
+         (laravel-model-query ',name))
+       (defun ,(intern (format "%s-find" s)) (id)
+         ,(format "Find `%s' by primary key ID, or nil." s)
+         (laravel-model-find ',name id))
+       (defun ,(intern (format "%s-find-or-fail" s)) (id)
+         ,(format "Find `%s' by primary key ID, or abort 404." s)
+         (laravel-model-find-or-fail ',name id))
+       (defun ,(intern (format "%s-all" s)) ()
+         ,(format "Return all `%s' records." s)
+         (laravel-model-all ',name))
+       (defun ,(intern (format "%s-create" s)) (attrs)
+         ,(format "Create a new `%s' record from ATTRS plist." s)
+         (laravel-model-create ',name attrs))
+       (defun ,(intern (format "%s-update" s)) (record attrs)
+         ,(format "Update `%s' RECORD with ATTRS plist." s)
+         (laravel-model-update ',name record attrs))
+       (defun ,(intern (format "%s-delete" s)) (record-or-id)
+         ,(format "Delete `%s' RECORD-OR-ID." s)
+         (laravel-model-delete ',name record-or-id))
+       (defun ,(intern (format "%s-save" s)) (record)
+         ,(format "Persist changes on `%s' RECORD." s)
+         (laravel-model-save ',name record))
+       ',name)))
+
+;;; Model CRUD & Querying
+
+(defun laravel-model-query (model-sym)
+  "Create a query builder bound to MODEL-SYM."
+  (let ((meta (laravel--get-model-meta model-sym)))
+    (laravel-table (laravel-model-meta-table meta) model-sym)))
+
+(defun laravel-model-find (model-sym id)
+  "Find MODEL-SYM record by primary key ID."
+  (let ((meta (laravel--get-model-meta model-sym)))
+    (laravel-first
+     (laravel-where (laravel-model-query model-sym)
+                    (laravel-model-meta-primary-key meta)
+                    id))))
+
+(defun laravel-model-find-or-fail (model-sym id)
+  "Find MODEL-SYM record by primary key ID or signal 404."
+  (or (laravel-model-find model-sym id)
+      (laravel-abort 404 (format "%s not found" model-sym))))
+
+(defun laravel-model-all (model-sym)
+  "Return all records for MODEL-SYM."
+  (laravel-get (laravel-model-query model-sym)))
+
+(defun laravel-model-create (model-sym attrs)
+  "Insert a new MODEL-SYM record with ATTRS plist and return the created record."
+  (let* ((meta (laravel--get-model-meta model-sym))
+         (data (laravel--normalize-attrs attrs))
+         (now (laravel-now-sql)))
+    (when (laravel-model-meta-timestamps meta)
+      (unless (plist-member data :created_at)
+        (setq data (plist-put data :created_at now)))
+      (unless (plist-member data :updated_at)
+        (setq data (plist-put data :updated_at now))))
+    (let ((id (laravel-insert (laravel-model-query model-sym) data)))
+      (laravel-model-find model-sym id))))
+
+(defun laravel-model-update (model-sym record attrs)
+  "Update RECORD (or primary key ID) of MODEL-SYM with ATTRS plist and return fresh record."
+  (let* ((meta (laravel--get-model-meta model-sym))
+         (pk (laravel-model-meta-primary-key meta))
+         (pk-kw (laravel--kw-for-col pk))
+         (id (if (listp record) (plist-get record pk-kw) record))
+         (data (laravel--normalize-attrs attrs)))
+    (when (laravel-model-meta-timestamps meta)
+      (unless (plist-member data :updated_at)
+        (setq data (plist-put data :updated_at (laravel-now-sql)))))
+    (laravel-update (laravel-where (laravel-model-query model-sym) pk id) data)
+    (laravel-model-find model-sym id)))
+
+(defun laravel-model-save (model-sym record)
+  "Persist RECORD of MODEL-SYM (updating if primary key exists, else inserting)."
+  (let* ((meta (laravel--get-model-meta model-sym))
+         (pk (laravel-model-meta-primary-key meta))
+         (pk-kw (laravel--kw-for-col pk))
+         (id (plist-get record pk-kw))
+         (clean (laravel--strip-internal record)))
+    (if id
+        (laravel-model-update model-sym id clean)
+      (laravel-model-create model-sym clean))))
+
+(defun laravel-model-delete (model-sym record-or-id)
+  "Delete RECORD-OR-ID of MODEL-SYM and return deleted row count."
+  (let* ((meta (laravel--get-model-meta model-sym))
+         (pk (laravel-model-meta-primary-key meta))
+         (pk-kw (laravel--kw-for-col pk))
+         (id (if (listp record-or-id) (plist-get record-or-id pk-kw) record-or-id)))
+    (laravel-delete (laravel-where (laravel-model-query model-sym) pk id))))
+
+(defun laravel-from-route (model-sym &optional param-name req)
+  "Resolve MODEL-SYM by route parameter PARAM-NAME (default MODEL-SYM) or abort 404."
+  (let* ((meta (laravel--get-model-meta model-sym))
+         (pname (or param-name model-sym))
+         (raw-val (laravel-request-param pname req))
+         (rkey (laravel-model-meta-route-key meta)))
+    (unless raw-val
+      (laravel-abort 404 (format "Missing route parameter %s" pname)))
+    (let ((val (if (and (eq rkey 'id) (string-match-p "\\`[0-9]+\\'" raw-val))
+                   (string-to-number raw-val)
+                 raw-val)))
+      (laravel-first-or-fail
+       (laravel-where (laravel-model-query model-sym) rkey val)))))
+
+;;; Relationships & Eager Loading
+
+(defun laravel-with (qb &rest relations)
+  "Eager load RELATIONS on query builder QB."
+  (let ((copy (laravel--copy-qb qb)))
+    (setf (laravel-query-builder-eager-loads copy)
+          (append (laravel-query-builder-eager-loads copy) relations))
+    copy))
+
+(defun laravel-with-count (qb &rest relations)
+  "Attach `<relation>_count' counts for RELATIONS on QB."
+  (let ((copy (laravel--copy-qb qb)))
+    (setf (laravel-query-builder-with-counts copy)
+          (append (laravel-query-builder-with-counts copy) relations))
+    copy))
+
+(defun laravel--find-relation-spec (model-sym rel-name)
+  "Find relation spec for REL-NAME on MODEL-SYM."
+  (let* ((meta (laravel--get-model-meta model-sym))
+         (rel (cl-find-if (lambda (r) (eq (cadr r) rel-name))
+                          (laravel-model-meta-relations meta))))
+    (unless rel
+      (signal 'laravel-error
+              (list (format "Relation `%s' is not defined on model `%s'" rel-name model-sym))))
+    rel))
+
+(defun laravel--eager-load-into (model-sym rows rel-name)
+  "Eager load REL-NAME onto ROWS of MODEL-SYM in one batched query."
+  (if (null rows)
+      rows
+    (let* ((spec (laravel--find-relation-spec model-sym rel-name))
+           (kind (car spec))
+           (opts (cddr spec))
+           (target-model (or (plist-get opts :model) rel-name))
+           (rel-kw (laravel--kw-for-col rel-name)))
+      (pcase kind
+        ('belongs-to
+         (let* ((fk (or (plist-get opts :foreign-key)
+                        (intern (format "%s_id" rel-name))))
+                (owner-key (or (plist-get opts :owner-key) 'id))
+                (fk-kw (laravel--kw-for-col fk))
+                (ok-kw (laravel--kw-for-col owner-key))
+                (ids (delete-dups (delq nil (mapcar (lambda (r) (plist-get r fk-kw)) rows))))
+                (related (when ids
+                           (laravel-get (laravel-where-in (laravel-model-query target-model)
+                                                          owner-key ids))))
+                (by-id (make-hash-table :test 'equal)))
+           (dolist (rel-row related)
+             (puthash (plist-get rel-row ok-kw) rel-row by-id))
+           (mapcar (lambda (r)
+                     (plist-put (copy-sequence r) rel-kw
+                                (gethash (plist-get r fk-kw) by-id)))
+                   rows)))
+        ('has-many
+         (let* ((fk (or (plist-get opts :foreign-key)
+                        (intern (format "%s_id" model-sym))))
+                (local-key (or (plist-get opts :local-key) 'id))
+                (fk-kw (laravel--kw-for-col fk))
+                (lk-kw (laravel--kw-for-col local-key))
+                (ids (delete-dups (delq nil (mapcar (lambda (r) (plist-get r lk-kw)) rows))))
+                (related (when ids
+                           (laravel-get (laravel-where-in (laravel-model-query target-model)
+                                                          fk ids))))
+                (grouped (make-hash-table :test 'equal)))
+           (dolist (rel-row related)
+             (let ((key (plist-get rel-row fk-kw)))
+               (puthash key (append (gethash key grouped) (list rel-row)) grouped)))
+           (mapcar (lambda (r)
+                     (plist-put (copy-sequence r) rel-kw
+                                (gethash (plist-get r lk-kw) grouped)))
+                   rows)))
+        ('has-one
+         (let* ((fk (or (plist-get opts :foreign-key)
+                        (intern (format "%s_id" model-sym))))
+                (local-key (or (plist-get opts :local-key) 'id))
+                (fk-kw (laravel--kw-for-col fk))
+                (lk-kw (laravel--kw-for-col local-key))
+                (ids (delete-dups (delq nil (mapcar (lambda (r) (plist-get r lk-kw)) rows))))
+                (related (when ids
+                           (laravel-get (laravel-where-in (laravel-model-query target-model)
+                                                          fk ids))))
+                (by-id (make-hash-table :test 'equal)))
+           (dolist (rel-row related)
+             (unless (gethash (plist-get rel-row fk-kw) by-id)
+               (puthash (plist-get rel-row fk-kw) rel-row by-id)))
+           (mapcar (lambda (r)
+                     (plist-put (copy-sequence r) rel-kw
+                                (gethash (plist-get r lk-kw) by-id)))
+                   rows)))
+        (_ rows)))))
+
+(defun laravel--attach-counts (model-sym rows rel-name)
+  "Attach `<rel-name>_count' counts onto ROWS of MODEL-SYM."
+  (if (null rows)
+      rows
+    (let* ((spec (laravel--find-relation-spec model-sym rel-name))
+           (opts (cddr spec))
+           (target-model (or (plist-get opts :model) rel-name))
+           (target-meta (laravel--get-model-meta target-model))
+           (fk (or (plist-get opts :foreign-key)
+                   (intern (format "%s_id" model-sym))))
+           (local-key (or (plist-get opts :local-key) 'id))
+           (lk-kw (laravel--kw-for-col local-key))
+           (fk-col (laravel--quote-ident fk))
+           (count-kw (intern (format ":%s_count" (laravel--quote-ident rel-name))))
+           (ids (delete-dups (delq nil (mapcar (lambda (r) (plist-get r lk-kw)) rows))))
+           (counts (make-hash-table :test 'equal)))
+      (when ids
+        (let* ((placeholders (mapconcat (lambda (_) "?") ids ", "))
+               (sql (format "SELECT %s AS k, COUNT(*) AS c FROM %s WHERE %s IN (%s) GROUP BY %s"
+                            fk-col (laravel-model-meta-table target-meta)
+                            fk-col placeholders fk-col)))
+          (dolist (r (laravel-db-select sql ids))
+            (puthash (plist-get r :k) (plist-get r :c) counts))))
+      (mapcar (lambda (r)
+                (plist-put (copy-sequence r) count-kw
+                           (gethash (plist-get r lk-kw) counts 0)))
+              rows))))
+
+(defun laravel--hydrate-model-rows (qb rows)
+  "Tag ROWS with `:_model', apply eager loads and relation counts for QB."
+  (let* ((model-sym (laravel-query-builder-model qb))
+         (tagged (mapcar (lambda (r) (plist-put (copy-sequence r) :_model model-sym))
+                         rows)))
+    (dolist (rel (laravel-query-builder-eager-loads qb))
+      (setq tagged (laravel--eager-load-into model-sym tagged rel)))
+    (dolist (rel (laravel-query-builder-with-counts qb))
+      (setq tagged (laravel--attach-counts model-sym tagged rel)))
+    tagged))
+
+(setq laravel-post-query-hook #'laravel--hydrate-model-rows)
+
+;;; Factories
+
+(defvar laravel--factory-seq 0
+  "Monotonic sequence counter for factories.")
+
+(defmacro laravel-deffactory (model-sym definition-fn)
+  "Register a factory DEFINITION-FN `(fn seq)' for MODEL-SYM."
+  (declare (indent 1))
+  `(puthash ',model-sym ,definition-fn laravel--registered-factories))
+
+(defun laravel-factory (model-sym &rest opts)
+  "Build or create records for MODEL-SYM using its registered factory.
+OPTS supports `:count' (integer), `:state' (plist or fn), and `:make' (non-nil skips DB)."
+  (let* ((def-fn (or (and laravel-current-app
+                          (gethash model-sym (laravel-app-factories laravel-current-app)))
+                     (gethash model-sym laravel--registered-factories)
+                     (signal 'laravel-error (list (format "No factory registered for %S" model-sym)))))
+         (count (plist-get opts :count))
+         (state (plist-get opts :state))
+         (make-only (plist-get opts :make))
+         (build-one
+          (lambda ()
+            (cl-incf laravel--factory-seq)
+            (let ((attrs (funcall def-fn laravel--factory-seq)))
+              (when state
+                (setq attrs (if (functionp state)
+                                (funcall state attrs)
+                              (let ((merged (copy-sequence attrs))
+                                    (cur state))
+                                (while cur
+                                  (setq merged (plist-put merged (car cur) (cadr cur)))
+                                  (setq cur (cddr cur)))
+                                merged))))
+              (if make-only
+                  attrs
+                (laravel-model-create model-sym attrs))))))
+    (if count
+        (cl-loop repeat count collect (funcall build-one))
+      (funcall build-one))))
+(setq laravel-json-preprocessor #'laravel-model-serialize)
+
+(provide 'laravel-model)
+;;; laravel-model.el ends here

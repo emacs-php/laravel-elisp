@@ -1,0 +1,526 @@
+;;; laravel-db.el --- SQLite database, query builder, schema, and migrations -*- lexical-binding: t; -*-
+
+;; Copyright (C) 2026  Friends of Emacs-PHP development
+;; SPDX-License-Identifier: MIT
+
+;;; Commentary:
+
+;; Built on Emacs 29+ native `sqlite' support. Provides connection management,
+;; parameterized query builder (`laravel-table'), schema blueprint DSL, and
+;; batch-tracked database migrations.
+
+;;; Code:
+
+(require 'cl-lib)
+(require 'subr-x)
+(require 'sqlite)
+(require 'laravel-core)
+
+;;; Identifier safety & value normalization
+
+(defun laravel--quote-ident (name)
+  "Validate and quote SQL identifier NAME (symbol or string)."
+  (let ((s (cond
+            ((keywordp name) (substring (symbol-name name) 1))
+            ((symbolp name) (symbol-name name))
+            (t name))))
+    (setq s (replace-regexp-in-string "-" "_" s))
+    (unless (string-match-p "\\`[A-Za-z_][A-Za-z0-9_.*]*\\'" s)
+      (signal 'laravel-error (list (format "Unsafe SQL identifier: %S" name))))
+    s))
+
+(defun laravel--sql-param (val)
+  "Normalize Elisp VAL for `sqlite-execute' / `sqlite-select' binding."
+  (cond
+   ((eq val t) 1)
+   ((eq val :json-false) 0)
+   ((null val) nil)
+   ((symbolp val) (symbol-name val))
+   (t val)))
+
+(defun laravel--row-to-plist (cols row)
+  "Convert SQLite column list COLS and ROW values into a keyword plist."
+  (let (plist)
+    (cl-loop for col in cols
+             for val in row
+             do (setq plist (plist-put plist (intern (concat ":" col)) val)))
+    plist))
+
+;;; Connection management
+
+(defun laravel-db (&optional app)
+  "Return the active SQLite connection handle for APP, opening it if needed."
+  (let ((a (laravel-app app)))
+    (or (laravel-app-db a)
+        (let ((target (or (laravel-app-db-database a) ":memory:")))
+          (unless (string= target ":memory:")
+            (let ((abs (laravel-path target a)))
+              (make-directory (file-name-directory abs) t)
+              (setq target abs)))
+          (let ((conn (if (string= target ":memory:")
+                          (sqlite-open)
+                        (sqlite-open target))))
+            (sqlite-execute conn "PRAGMA foreign_keys = ON")
+            (setf (laravel-app-db a) conn)
+            conn)))))
+
+(defun laravel-db-close (&optional app)
+  "Close APP's SQLite database connection if open."
+  (let ((a (laravel-app app)))
+    (when (laravel-app-db a)
+      (sqlite-close (laravel-app-db a))
+      (setf (laravel-app-db a) nil))))
+
+(defun laravel-db-select (sql &optional params app)
+  "Execute parameterized SELECT SQL with PARAMS and return a list of plists."
+  (let* ((conn (laravel-db app))
+         (bound (mapcar #'laravel--sql-param params))
+         (res (sqlite-select conn sql bound 'full))
+         (cols (car res))
+         (rows (cdr res)))
+    (mapcar (lambda (row) (laravel--row-to-plist cols row)) rows)))
+
+(defun laravel-db-execute (sql &optional params app)
+  "Execute parameterized DML/DDL SQL with PARAMS and return affected row count."
+  (let ((conn (laravel-db app))
+        (bound (mapcar #'laravel--sql-param params)))
+    (sqlite-execute conn sql bound)))
+
+(defun laravel-db-insert-get-id (sql &optional params app)
+  "Execute INSERT SQL with PARAMS and return `last_insert_rowid()'."
+  (let ((conn (laravel-db app))
+        (bound (mapcar #'laravel--sql-param params)))
+    (sqlite-execute conn sql bound)
+    (caar (sqlite-select conn "SELECT last_insert_rowid()"))))
+
+(defun laravel-db-transaction (fn &optional app)
+  "Execute FN inside a SQLite transaction on APP."
+  (let ((conn (laravel-db app)))
+    (sqlite-transaction conn)
+    (condition-case err
+        (prog1 (funcall fn)
+          (sqlite-commit conn))
+      (error
+       (ignore-errors (sqlite-rollback conn))
+       (signal (car err) (cdr err))))))
+
+;;; Query Builder
+
+(cl-defstruct (laravel-query-builder
+               (:constructor laravel--make-qb)
+               (:copier laravel--copy-qb))
+  "Immutable-style SQL query builder."
+  (table nil)
+  (model nil)
+  (columns '("*"))
+  (wheres nil)
+  (orders nil)
+  (limit-val nil)
+  (offset-val nil)
+  (eager-loads nil)
+  (with-counts nil))
+
+(defun laravel-table (table &optional model)
+  "Start a query builder for TABLE (symbol or string), optionally bound to MODEL."
+  (laravel--make-qb :table (laravel--quote-ident table) :model model))
+
+(defun laravel-select (qb &rest cols)
+  "Set selected columns COLS on QB."
+  (let ((copy (laravel--copy-qb qb)))
+    (setf (laravel-query-builder-columns copy)
+          (mapcar #'laravel--quote-ident cols))
+    copy))
+
+(defun laravel--normalize-op (op)
+  "Normalize comparison operator symbol/string OP."
+  (pcase op
+    ((or '= 'eq "=") "=")
+    ((or '!= '<> 'neq "!=" "<>") "!=")
+    ((or '< 'lt "<") "<")
+    ((or '<= 'lte "<=") "<=")
+    ((or '> 'gt ">") ">")
+    ((or '>= 'gte ">=") ">=")
+    ((or 'like "like" "LIKE") "LIKE")
+    (_ (signal 'laravel-error (list (format "Unsupported SQL operator: %S" op))))))
+
+(defun laravel-where (qb col op-or-val &optional val)
+  "Add AND WHERE clause for COL on QB.
+Supports 3-arg `(laravel-where qb col op-or-val)' (=) and 4-arg `(laravel-where qb col op val)'."
+  (let* ((copy (laravel--copy-qb qb))
+         (has-op (not (null val)))
+         (op (if has-op (laravel--normalize-op op-or-val) "="))
+         (v (if has-op val op-or-val))
+         (clause (list :bool 'AND :type 'basic :col (laravel--quote-ident col) :op op :val v)))
+    (setf (laravel-query-builder-wheres copy)
+          (append (laravel-query-builder-wheres copy) (list clause)))
+    copy))
+
+(defun laravel-or-where (qb col op-or-val &optional val)
+  "Add OR WHERE clause for COL on QB."
+  (let* ((copy (laravel--copy-qb qb))
+         (has-op (not (null val)))
+         (op (if has-op (laravel--normalize-op op-or-val) "="))
+         (v (if has-op val op-or-val))
+         (clause (list :bool 'OR :type 'basic :col (laravel--quote-ident col) :op op :val v)))
+    (setf (laravel-query-builder-wheres copy)
+          (append (laravel-query-builder-wheres copy) (list clause)))
+    copy))
+
+(defun laravel-where-null (qb col)
+  "Add WHERE COL IS NULL to QB."
+  (let ((copy (laravel--copy-qb qb)))
+    (setf (laravel-query-builder-wheres copy)
+          (append (laravel-query-builder-wheres copy)
+                  (list (list :bool 'AND :type 'null :col (laravel--quote-ident col)))))
+    copy))
+
+(defun laravel-where-not-null (qb col)
+  "Add WHERE COL IS NOT NULL to QB."
+  (let ((copy (laravel--copy-qb qb)))
+    (setf (laravel-query-builder-wheres copy)
+          (append (laravel-query-builder-wheres copy)
+                  (list (list :bool 'AND :type 'not-null :col (laravel--quote-ident col)))))
+    copy))
+
+(defun laravel-where-in (qb col values)
+  "Add WHERE COL IN (VALUES...) to QB."
+  (let ((copy (laravel--copy-qb qb)))
+    (setf (laravel-query-builder-wheres copy)
+          (append (laravel-query-builder-wheres copy)
+                  (list (list :bool 'AND :type 'in :col (laravel--quote-ident col) :vals values))))
+    copy))
+
+(defun laravel-order-by (qb col &optional dir)
+  "Add ORDER BY COL DIR (`asc' or `desc') to QB."
+  (let* ((copy (laravel--copy-qb qb))
+         (d (if (and dir (member (downcase (format "%s" dir)) '("desc" "DESC")))
+                "DESC"
+              "ASC")))
+    (setf (laravel-query-builder-orders copy)
+          (append (laravel-query-builder-orders copy)
+                  (list (format "%s %s" (laravel--quote-ident col) d))))
+    copy))
+
+(defun laravel-latest (qb &optional col)
+  "Order QB descending by COL (default `created_at')."
+  (laravel-order-by qb (or col 'created_at) 'desc))
+
+(defun laravel-oldest (qb &optional col)
+  "Order QB ascending by COL (default `created_at')."
+  (laravel-order-by qb (or col 'created_at) 'asc))
+
+(defun laravel-limit (qb n)
+  "Limit QB to N rows."
+  (let ((copy (laravel--copy-qb qb)))
+    (setf (laravel-query-builder-limit-val copy) n)
+    copy))
+
+(defun laravel-offset (qb n)
+  "Offset QB by N rows."
+  (let ((copy (laravel--copy-qb qb)))
+    (setf (laravel-query-builder-offset-val copy) n)
+    copy))
+
+(defun laravel--compile-wheres (wheres)
+  "Compile WHERES into `(SQL-FRAGMENT . PARAMS-LIST)'."
+  (if (null wheres)
+      (cons "" nil)
+    (let ((parts nil)
+          (params nil)
+          (first t))
+      (dolist (w wheres)
+        (let* ((bool (if first "" (format " %s " (plist-get w :bool))))
+               (type (plist-get w :type))
+               (col (plist-get w :col)))
+          (setq first nil)
+          (pcase type
+            ('basic
+             (push (format "%s%s %s ?" bool col (plist-get w :op)) parts)
+             (push (plist-get w :val) params))
+            ('null
+             (push (format "%s%s IS NULL" bool col) parts))
+            ('not-null
+             (push (format "%s%s IS NOT NULL" bool col) parts))
+            ('in
+             (let ((vals (plist-get w :vals)))
+               (if (null vals)
+                   (push (format "%s1 = 0" bool) parts)
+                 (push (format "%s%s IN (%s)"
+                               bool col
+                               (mapconcat (lambda (_) "?") vals ", "))
+                       parts)
+                 (dolist (v vals) (push v params))))))))
+      (cons (concat " WHERE " (string-join (nreverse parts) ""))
+            (nreverse params)))))
+
+(defun laravel--compile-select (qb)
+  "Compile QB into `(SQL . PARAMS)'."
+  (let* ((cols (string-join (laravel-query-builder-columns qb) ", "))
+         (where-pair (laravel--compile-wheres (laravel-query-builder-wheres qb)))
+         (orders (laravel-query-builder-orders qb))
+         (lim (laravel-query-builder-limit-val qb))
+         (off (laravel-query-builder-offset-val qb))
+         (sql (concat (format "SELECT %s FROM %s" cols (laravel-query-builder-table qb))
+                      (car where-pair)
+                      (when orders (concat " ORDER BY " (string-join orders ", ")))
+                      (when lim (format " LIMIT %d" lim))
+                      (when off (format " OFFSET %d" off)))))
+    (cons sql (cdr where-pair))))
+
+(defvar laravel-post-query-hook nil
+  "Function `(fn qb rows)' called after `laravel-get' to hydrate models/relations.")
+
+(defun laravel-get (qb)
+  "Execute SELECT on QB and return list of rows (hydrating model & relations if set)."
+  (let* ((compiled (laravel--compile-select qb))
+         (rows (laravel-db-select (car compiled) (cdr compiled))))
+    (if (and (laravel-query-builder-model qb) laravel-post-query-hook)
+        (funcall laravel-post-query-hook qb rows)
+      rows)))
+
+(defun laravel-first (qb)
+  "Execute QB with LIMIT 1 and return the first row or nil."
+  (car (laravel-get (laravel-limit qb 1))))
+
+(defun laravel-first-or-fail (qb)
+  "Execute QB with LIMIT 1 or signal `laravel-not-found-error' if none."
+  (or (laravel-first qb)
+      (laravel-abort 404 "Record not found")))
+
+(defun laravel-count (qb)
+  "Return the number of matching rows for QB."
+  (let* ((where-pair (laravel--compile-wheres (laravel-query-builder-wheres qb)))
+         (sql (concat (format "SELECT COUNT(*) AS aggregate FROM %s"
+                              (laravel-query-builder-table qb))
+                      (car where-pair)))
+         (row (car (laravel-db-select sql (cdr where-pair)))))
+    (or (plist-get row :aggregate) 0)))
+
+(defun laravel-exists-p (qb)
+  "Return non-nil if any row matches QB."
+  (> (laravel-count qb) 0))
+
+(defun laravel-paginate (qb &optional per-page page)
+  "Paginate QB returning `(:data ... :total ... :per_page ... :current_page ... :last_page ...)'."
+  (let* ((pp (max 1 (or per-page 15)))
+         (pg (max 1 (or page 1)))
+         (total (laravel-count qb))
+         (last-page (max 1 (ceiling (/ (float total) pp))))
+         (data (laravel-get (laravel-offset (laravel-limit qb pp) (* (1- pg) pp)))))
+    (list :data data
+          :total total
+          :per_page pp
+          :current_page pg
+          :last_page last-page)))
+
+(defun laravel-insert (qb values-plist)
+  "Insert VALUES-PLIST into QB's table and return the new row ID."
+  (let ((cols nil)
+        (placeholders nil)
+        (params nil)
+        (cur values-plist))
+    (while cur
+      (push (laravel--quote-ident (car cur)) cols)
+      (push "?" placeholders)
+      (push (cadr cur) params)
+      (setq cur (cddr cur)))
+    (let ((sql (format "INSERT INTO %s (%s) VALUES (%s)"
+                       (laravel-query-builder-table qb)
+                       (string-join (nreverse cols) ", ")
+                       (string-join (nreverse placeholders) ", "))))
+      (laravel-db-insert-get-id sql (nreverse params)))))
+
+(defun laravel-update (qb values-plist)
+  "Update rows matching QB with VALUES-PLIST and return affected row count."
+  (let ((sets nil)
+        (params nil)
+        (cur values-plist))
+    (while cur
+      (push (format "%s = ?" (laravel--quote-ident (car cur))) sets)
+      (push (cadr cur) params)
+      (setq cur (cddr cur)))
+    (let* ((where-pair (laravel--compile-wheres (laravel-query-builder-wheres qb)))
+           (sql (concat (format "UPDATE %s SET %s"
+                                (laravel-query-builder-table qb)
+                                (string-join (nreverse sets) ", "))
+                        (car where-pair))))
+      (laravel-db-execute sql (append (nreverse params) (cdr where-pair))))))
+
+(defun laravel-delete (qb)
+  "Delete rows matching QB and return affected row count."
+  (let* ((where-pair (laravel--compile-wheres (laravel-query-builder-wheres qb)))
+         (sql (concat (format "DELETE FROM %s" (laravel-query-builder-table qb))
+                      (car where-pair))))
+    (laravel-db-execute sql (cdr where-pair))))
+
+;;; Schema Builder
+
+(cl-defstruct (laravel-blueprint
+               (:constructor laravel--make-blueprint)
+               (:copier nil))
+  "Table schema blueprint used inside `laravel-schema-create'."
+  (table nil)
+  (columns nil))
+
+(defun laravel--bp-add-column (bp name sql-type &rest opts)
+  "Append column definition for NAME of SQL-TYPE with OPTS to BP."
+  (let* ((col (laravel--quote-ident name))
+         (nullable (plist-get opts :nullable))
+         (unique (plist-get opts :unique))
+         (pk (plist-get opts :primary-key))
+         (default-val (plist-get opts :default))
+         (has-default (plist-member opts :default))
+         (parts (list col sql-type)))
+    (when pk (setq parts (append parts '("PRIMARY KEY AUTOINCREMENT"))))
+    (when (and (not pk) (not nullable))
+      (setq parts (append parts '("NOT NULL"))))
+    (when unique (setq parts (append parts '("UNIQUE"))))
+    (when has-default
+      (setq parts (append parts (list (format "DEFAULT %s"
+                                              (cond
+                                               ((null default-val) "NULL")
+                                               ((numberp default-val) (number-to-string default-val))
+                                               ((eq default-val t) "1")
+                                               ((eq default-val :json-false) "0")
+                                               (t (format "'%s'"
+                                                          (replace-regexp-in-string "'" "''" (format "%s" default-val))))))))))
+    (setf (laravel-blueprint-columns bp)
+          (append (laravel-blueprint-columns bp) (list (string-join parts " "))))
+    bp))
+
+(defun laravel-bp-id (bp &optional col)
+  "Add auto-incrementing primary key COL (default `id') to BP."
+  (laravel--bp-add-column bp (or col 'id) "INTEGER" :primary-key t))
+
+(defun laravel-bp-string (bp col &rest opts)
+  "Add TEXT/VARCHAR column COL with OPTS to BP."
+  (apply #'laravel--bp-add-column bp col "TEXT" opts))
+
+(defun laravel-bp-text (bp col &rest opts)
+  "Add TEXT column COL with OPTS to BP."
+  (apply #'laravel--bp-add-column bp col "TEXT" opts))
+
+(defun laravel-bp-integer (bp col &rest opts)
+  "Add INTEGER column COL with OPTS to BP."
+  (apply #'laravel--bp-add-column bp col "INTEGER" opts))
+
+(defun laravel-bp-boolean (bp col &rest opts)
+  "Add boolean (INTEGER 0/1) column COL with OPTS to BP."
+  (apply #'laravel--bp-add-column bp col "INTEGER" opts))
+
+(defun laravel-bp-timestamp (bp col &rest opts)
+  "Add timestamp (TEXT ISO/SQL) column COL with OPTS to BP."
+  (apply #'laravel--bp-add-column bp col "TEXT" opts))
+
+(defun laravel-bp-timestamps (bp)
+  "Add nullable `created_at' and `updated_at' columns to BP."
+  (laravel-bp-timestamp bp 'created_at :nullable t)
+  (laravel-bp-timestamp bp 'updated_at :nullable t))
+
+(defun laravel-bp-remember-token (bp)
+  "Add nullable `remember_token' column to BP."
+  (laravel-bp-string bp 'remember_token :nullable t))
+
+(defun laravel-bp-foreign-id (bp col &rest opts)
+  "Add foreign ID INTEGER column COL with OPTS to BP."
+  (apply #'laravel--bp-add-column bp col "INTEGER" opts))
+
+(defun laravel-schema-create (table fn)
+  "Create TABLE by invoking FN with a `laravel-blueprint'."
+  (let* ((tbl (laravel--quote-ident table))
+         (bp (laravel--make-blueprint :table tbl)))
+    (funcall fn bp)
+    (let ((sql (format "CREATE TABLE IF NOT EXISTS %s (%s)"
+                       tbl
+                       (string-join (laravel-blueprint-columns bp) ", "))))
+      (laravel-db-execute sql))))
+
+(defun laravel-schema-drop-if-exists (table)
+  "Drop TABLE if it exists."
+  (laravel-db-execute (format "DROP TABLE IF EXISTS %s" (laravel--quote-ident table))))
+
+(defun laravel-schema-has-table-p (table)
+  "Return non-nil if TABLE exists in the SQLite database."
+  (not (null (laravel-db-select
+              "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?"
+              (list (laravel--quote-ident table))))))
+
+;;; Migrations
+
+(defun laravel--ensure-migrations-table ()
+  "Create the internal `migrations' tracking table if missing."
+  (unless (laravel-schema-has-table-p 'migrations)
+    (laravel-schema-create 'migrations
+      (lambda (table)
+        (laravel-bp-id table)
+        (laravel-bp-string table 'migration)
+        (laravel-bp-integer table 'batch)))))
+
+(defun laravel-migration-entry (name up-fn &optional down-fn)
+  "Construct a migration plist with NAME, UP-FN, and optional DOWN-FN."
+  (list :name name :up up-fn :down down-fn))
+
+(defun laravel-migrate (&optional app)
+  "Run all pending migrations registered on APP. Returns list of executed names."
+  (laravel-with-app (laravel-app app)
+    (laravel--ensure-migrations-table)
+    (let* ((applied (mapcar (lambda (r) (plist-get r :migration))
+                            (laravel-db-select "SELECT migration FROM migrations")))
+           (max-batch (or (plist-get (car (laravel-db-select
+                                           "SELECT COALESCE(MAX(batch), 0) AS b FROM migrations"))
+                                     :b)
+                          0))
+           (next-batch (1+ max-batch))
+           (ran nil))
+      (dolist (m (laravel-app-migrations (laravel-app)))
+        (let ((name (plist-get m :name))
+              (up (plist-get m :up)))
+          (unless (member name applied)
+            (laravel-db-transaction
+             (lambda ()
+               (funcall up)
+               (laravel-db-execute
+                "INSERT INTO migrations (migration, batch) VALUES (?, ?)"
+                (list name next-batch))))
+            (push name ran))))
+      (nreverse ran))))
+
+(defun laravel-migrate-rollback (&optional app)
+  "Rollback the last migration batch on APP. Returns list of rolled back names."
+  (laravel-with-app (laravel-app app)
+    (laravel--ensure-migrations-table)
+    (let* ((max-batch (or (plist-get (car (laravel-db-select
+                                           "SELECT COALESCE(MAX(batch), 0) AS b FROM migrations"))
+                                     :b)
+                          0))
+           (rows (when (> max-batch 0)
+                   (laravel-db-select
+                    "SELECT migration FROM migrations WHERE batch = ? ORDER BY id DESC"
+                    (list max-batch))))
+           (migs (laravel-app-migrations (laravel-app)))
+           (rolled nil))
+      (dolist (row rows)
+        (let* ((name (plist-get row :migration))
+               (entry (cl-find-if (lambda (m) (string= (plist-get m :name) name)) migs))
+               (down (and entry (plist-get entry :down))))
+          (laravel-db-transaction
+           (lambda ()
+             (when down (funcall down))
+             (laravel-db-execute "DELETE FROM migrations WHERE migration = ?" (list name))))
+          (push name rolled)))
+      (nreverse rolled))))
+
+(defun laravel-migrate-fresh (&optional app)
+  "Drop all tables and re-run all migrations on APP."
+  (laravel-with-app (laravel-app app)
+    (let ((tables (laravel-db-select
+                   "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")))
+      (laravel-db-execute "PRAGMA foreign_keys = OFF")
+      (unwind-protect
+          (dolist (tbl tables)
+            (laravel-schema-drop-if-exists (plist-get tbl :name)))
+        (laravel-db-execute "PRAGMA foreign_keys = ON")))
+    (laravel-migrate)))
+
+(provide 'laravel-db)
+;;; laravel-db.el ends here

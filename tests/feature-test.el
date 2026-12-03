@@ -1,0 +1,92 @@
+;;; feature-test.el --- Full-stack HTTP feature tests -*- lexical-binding: t; -*-
+
+;;; Code:
+
+(require 'ert)
+(require 'test-helper)
+
+(laravel-deftest the-welcome-page-renders-inertia ()
+                 (thread-first (laravel-test-get "/")
+                               (laravel-assert-ok)
+                               (laravel-assert-inertia "Welcome")
+                               (laravel-assert-inertia-prop 'laravelVersion laravel-version)))
+
+(laravel-deftest the-api-reports-laravels-version ()
+                 (thread-first (laravel-test-get-json "/api/version")
+                               (laravel-assert-ok)
+                               (laravel-assert-json (list :laravel laravel-version :emacs emacs-version))))
+
+(laravel-deftest guests-cannot-create-posts ()
+                 ;; First GET to obtain session & XSRF token, then POST without auth
+                 (laravel-test-get "/")
+                 (thread-first (laravel-test-post "/posts" '(:title "Unauth" :body "Blocked"))
+                               (laravel-assert-redirect "/login"))
+                 (thread-first (laravel-test-post-json "/posts" '(:title "Unauth" :body "Blocked"))
+                               (laravel-assert-unauthorized)))
+
+(laravel-deftest authenticated-users-can-create-update-publish-and-delete-posts ()
+                 (let ((author (laravel-factory 'user :state '(:name "Author" :email "author@example.com")))
+                       (other  (laravel-factory 'user :state '(:name "Other" :email "other@example.com"))))
+                   (laravel-test-acting-as author)
+
+                   ;; Validation errors return 422 on JSON
+                   (thread-first (laravel-test-post-json "/posts" '(:title "" :body ""))
+                                 (laravel-assert-validation-errors 'title 'body))
+
+                   ;; Valid creation
+                   (thread-first (laravel-test-post-json "/posts" '(:title "Hello Elisp" :body "Full stack!"))
+                                 (laravel-assert-created)
+                                 (laravel-assert-json-path "post.title" "Hello Elisp"))
+
+                   (laravel-assert-database-has 'posts '(:title "Hello Elisp"))
+
+                   (let ((post (laravel-first (laravel-where (post-query) 'title "Hello Elisp"))))
+                     ;; Inertia XHR visit to /posts/{post}
+                     (let ((inertia-client (laravel-test-with-inertia
+                                            (laravel-test-new-client (laravel-app) nil))))
+                       (thread-first (laravel-test-get (format "/posts/%d" (plist-get post :id)) inertia-client)
+                                     (laravel-assert-ok)
+                                     (laravel-assert-inertia "Posts/Show")))
+
+                     ;; Another user cannot update or delete (policy returns 403)
+                     (laravel-test-acting-as other)
+                     (thread-first (laravel-test-put (format "/posts/%d" (plist-get post :id))
+                                                     '(:title "Hacked" :body "Nope")
+                                                     nil
+                                                     '(("Accept" . "application/json")))
+                                   (laravel-assert-forbidden))
+
+                     ;; Author can publish -> dispatches event and queues job
+                     (laravel-test-acting-as author)
+                     (laravel-fake-events)
+                     (laravel-fake-queue)
+                     (thread-first (laravel-test-post-json (format "/posts/%d/publish" (plist-get post :id)))
+                                   (laravel-assert-ok))
+                     (laravel-assert-event-dispatched 'post-published)
+                     (laravel-assert-job-pushed 'notify-subscribers)
+
+                     ;; Author can delete
+                     (thread-first (laravel-test-delete (format "/posts/%d" (plist-get post :id))
+                                                        nil nil '(("Accept" . "application/json")))
+                                   (laravel-assert-no-content))
+                     (laravel-assert-database-missing 'posts (list :id (plist-get post :id))))))
+
+(laravel-deftest csrf-token-is-enforced-on-web-mutations ()
+                 (let ((user (laravel-factory 'user)))
+                   ;; Establish session via GET /
+                   (laravel-test-get "/")
+                   (laravel-test-acting-as user)
+                   ;; Send POST with explicit bogus X-CSRF-TOKEN
+                   (thread-first (laravel-test-post "/posts"
+                                                    '(:title "CSRF" :body "Test")
+                                                    nil
+                                                    '(("X-XSRF-TOKEN" . "wrong-token")
+                                                      ("Accept" . "application/json")))
+                                 (laravel-assert-status 419))))
+
+(laravel-deftest missing-route-model-returns-404 ()
+                 (thread-first (laravel-test-get-json "/posts/99999")
+                               (laravel-assert-not-found)))
+
+(provide 'feature-test)
+;;; feature-test.el ends here

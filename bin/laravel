@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+exec emacs --batch -Q \
+  -L "$ROOT_DIR/lisp" \
+  -l "$ROOT_DIR/bootstrap/app.el" \
+  --eval "(laravel-cli-main (app-create) command-line-args-left)" \
+  -- "$@"
