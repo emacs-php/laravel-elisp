@@ -199,5 +199,25 @@
     (should (assoc "email" (nth 2 err)))
     (should (assoc "user_id" (nth 2 err)))))
 
+(ert-deftest test-artisan-code-generators ()
+  (let* ((tmp-dir (make-temp-file "laravel-gen-" t))
+         (app (laravel-configure :base-path tmp-dir)))
+    (unwind-protect
+        (laravel-with-app app
+          (let ((laravel-console-output-fn #'ignore))
+            (laravel-run-command "make:model" '("comment") app)
+            (laravel-run-command "make:handler" '("comments") app)
+            (laravel-run-command "make:migration" '("create_comments_table") app)
+            (laravel-run-command "make:job" '("send-digest") app)
+            (laravel-run-command "make:test" '("comments") app))
+          (should (file-exists-p (expand-file-name "models/comment.el" tmp-dir)))
+          (should (file-exists-p (expand-file-name "handlers/comments.el" tmp-dir)))
+          (should (file-exists-p (expand-file-name "jobs/send_digest.el" tmp-dir)))
+          (should (file-exists-p (expand-file-name "tests/comments-test.el" tmp-dir)))
+          (should (= (length (directory-files (expand-file-name "database/migrations" tmp-dir)
+                                              nil "\\.el\\'"))
+                     1)))
+      (delete-directory tmp-dir t))))
+
 (provide 'core-test)
 ;;; core-test.el ends here

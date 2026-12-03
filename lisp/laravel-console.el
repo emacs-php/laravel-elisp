@@ -174,6 +174,198 @@
         (h (or host "127.0.0.1")))
     (laravel-serve :host h :port p :app (laravel-app) :blocking noninteractive)))
 
+;;; Code Generators (`make:*') & Tinker REPL
+
+(defun laravel--prompt-or-arg (val prompt)
+  "Return VAL if non-empty string, or prompt interactively via PROMPT."
+  (let ((v (or val (unless noninteractive (read-string prompt)))))
+    (when (or (null v) (string-empty-p (string-trim v)))
+      (signal 'laravel-error (list (format "Missing required argument (%s)" prompt))))
+    (string-trim v)))
+
+(defun laravel--write-generated-file (rel-path content)
+  "Write generated CONTENT to REL-PATH under active app root."
+  (let ((abs (laravel-path rel-path (laravel-app))))
+    (when (file-exists-p abs)
+      (signal 'laravel-error (list (format "File already exists: %s" rel-path))))
+    (make-directory (file-name-directory abs) t)
+    (with-temp-file abs
+      (insert content))
+    (laravel-console-success "Created %s" rel-path)
+    abs))
+
+(laravel-defcommand "make:model" "Generate a new Eloquent model and factory" (&optional name)
+  (let* ((raw (laravel--prompt-or-arg name "Model name (e.g. comment): "))
+         (kebab (downcase (replace-regexp-in-string "_" "-" raw)))
+         (snake (replace-regexp-in-string "-" "_" kebab))
+         (table (laravel-pluralize snake))
+         (rel (format "models/%s.el" snake)))
+    (laravel--write-generated-file
+     rel
+     (format ";;; %s.el --- %s model -*- lexical-binding: t; -*-
+
+;;; Code:
+
+(require 'laravel-core)
+(require 'laravel-model)
+
+(laravel-defmodel %s
+  :table %S)
+
+(laravel-deffactory %s
+  (lambda (_seq)
+    (list)))
+
+(provide 'app-model-%s)
+;;; %s.el ends here
+" snake (capitalize kebab) kebab table kebab kebab snake))))
+
+(laravel-defcommand "make:handler" "Generate a new RESTful resource handler" (&optional name)
+  (let* ((raw (laravel--prompt-or-arg name "Resource handler name (e.g. comments): "))
+         (kebab (downcase (replace-regexp-in-string "_" "-" raw)))
+         (snake (replace-regexp-in-string "-" "_" kebab))
+         (rel (format "handlers/%s.el" snake)))
+    (laravel--write-generated-file
+     rel
+     (format ";;; %s.el --- Resource handler for %s -*- lexical-binding: t; -*-
+
+;;; Code:
+
+(require 'laravel-core)
+(require 'laravel-http)
+(require 'laravel-inertia)
+
+(defun app-%s-index (_req)
+  \"Display a listing of %s.\"
+  (laravel-response-json (list :data nil)))
+
+(defun app-%s-show (req)
+  \"Display a single %s resource.\"
+  (laravel-response-json (list :id (laravel-request-param 'id req))))
+
+(defun app-%s-store (_req)
+  \"Store a newly created %s.\"
+  (laravel-response-json (list :created t) 201))
+
+(defun app-%s-update (_req)
+  \"Update the specified %s.\"
+  (laravel-response-json (list :updated t)))
+
+(defun app-%s-destroy (_req)
+  \"Remove the specified %s.\"
+  (laravel-make-response :status 204 :body \"\"))
+
+(provide 'app-handler-%s)
+;;; %s.el ends here
+" snake kebab kebab kebab kebab kebab kebab kebab kebab kebab kebab kebab kebab snake))))
+
+(laravel-defcommand "make:migration" "Generate a new database migration file" (&optional name)
+  (let* ((raw (laravel--prompt-or-arg name "Migration name (e.g. create_comments_table): "))
+         (snake (downcase (replace-regexp-in-string "-" "_" raw)))
+         (ts (format-time-string "%Y_%m_%d_%H%M%S" (laravel-now) t))
+         (slug (format "%s_%s" ts snake))
+         (rel (format "database/migrations/%s.el" slug)))
+    (laravel--write-generated-file
+     rel
+     (format ";;; %s.el --- Migration %s -*- lexical-binding: t; -*-
+
+;;; Code:
+
+(require 'laravel-db)
+
+(defun migration-%s ()
+  \"Return migration entry for %s.\"
+  (laravel-migration-entry
+   %S
+   (lambda ()
+     ;; (laravel-schema-create 'table (lambda (table) (laravel-bp-id table)))
+     )
+   (lambda ()
+     ;; (laravel-schema-drop-if-exists 'table)
+     )))
+
+(provide 'migration-%s)
+;;; %s.el ends here
+" slug snake (replace-regexp-in-string "_" "-" slug) snake slug
+(replace-regexp-in-string "_" "-" slug) slug))))
+
+(laravel-defcommand "make:command" "Generate a new Artisan command" (&optional name)
+  (let* ((raw (laravel--prompt-or-arg name "Command name (e.g. posts:prune): "))
+         (slug (downcase (replace-regexp-in-string "[:_]" "-" raw)))
+         (snake (replace-regexp-in-string "-" "_" slug))
+         (rel (format "commands/%s.el" snake)))
+    (laravel--write-generated-file
+     rel
+     (format ";;; %s.el --- Artisan command %s -*- lexical-binding: t; -*-
+
+;;; Code:
+
+(require 'laravel-console)
+
+(laravel-defcommand %S \"Describe %s command\" ()
+  (laravel-console-info \"Running %s...\"))
+
+(provide 'app-command-%s)
+;;; %s.el ends here
+" snake raw raw raw raw slug snake))))
+
+(laravel-defcommand "make:job" "Generate a new queued job" (&optional name)
+  (let* ((raw (laravel--prompt-or-arg name "Job name (e.g. process-export): "))
+         (kebab (downcase (replace-regexp-in-string "_" "-" raw)))
+         (snake (replace-regexp-in-string "-" "_" kebab))
+         (rel (format "jobs/%s.el" snake)))
+    (laravel--write-generated-file
+     rel
+     (format ";;; %s.el --- Queued job %s -*- lexical-binding: t; -*-
+
+;;; Code:
+
+(require 'laravel-async)
+
+(laravel-defjob %s (payload)
+  (laravel-log 'info \"Running job %s: %%S\" payload))
+
+(provide 'app-job-%s)
+;;; %s.el ends here
+" snake kebab kebab kebab kebab snake))))
+
+(laravel-defcommand "make:test" "Generate a new ERT feature test" (&optional name)
+  (let* ((raw (laravel--prompt-or-arg name "Test name (e.g. comments): "))
+         (kebab (downcase (replace-regexp-in-string "_" "-" raw)))
+         (base (if (string-suffix-p "-test" kebab) kebab (concat kebab "-test")))
+         (rel (format "tests/%s.el" base)))
+    (laravel--write-generated-file
+     rel
+     (format ";;; %s.el --- Feature tests for %s -*- lexical-binding: t; -*-
+
+;;; Code:
+
+(require 'ert)
+(require 'test-helper)
+
+(laravel-deftest %s-example ()
+  (thread-first (laravel-test-get \"/\")
+                (laravel-assert-ok)))
+
+(provide '%s)
+;;; %s.el ends here
+" base kebab kebab base base))))
+
+;;;###autoload
+(defun laravel-tinker ()
+  "Open an interactive Emacs Lisp REPL (`ielm') bound to `laravel-current-app'."
+  (interactive)
+  (require 'ielm)
+  (let ((app (laravel-app)))
+    (ielm "*Laravel Tinker*")
+    (with-current-buffer "*Laravel Tinker*"
+      (setq-local laravel-current-app app))))
+
+(laravel-defcommand "tinker" "Interact with your application in an Emacs REPL" ()
+  (if noninteractive
+      (laravel-console-info "Use `M-x laravel-tinker' inside Emacs for the interactive REPL.")
+    (laravel-tinker)))
+
 ;;; Interactive Emacs & CLI Entrypoints
 
 ;;;###autoload
