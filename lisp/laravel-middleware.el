@@ -341,5 +341,57 @@ Optional KEY-FN computes the limiter key from REQ."
             "<!doctype html><html><body><h1>500 Server Error</h1></body></html>")
           500))))))
 
+;;; Content Negotiation & Mutation Response Helpers
+
+(defmacro laravel-respond (&rest clauses)
+  "Negotiate HTTP response lazily from CLAUSES plist.
+Supported keys: `:req', `:status', `:json', `:inertia', `:html', `:text'."
+  (declare (indent 0))
+  (let ((r-sym (gensym "req-"))
+        (req-expr (plist-get clauses :req))
+        (status-expr (or (plist-get clauses :status) 200))
+        (json-expr (plist-get clauses :json))
+        (inertia-expr (plist-get clauses :inertia))
+        (html-expr (plist-get clauses :html))
+        (text-expr (plist-get clauses :text)))
+    `(let ((,r-sym ,(or req-expr 'laravel-current-request)))
+       (if (and ,r-sym (laravel-request-wants-json-p ,r-sym))
+           (laravel-response-json ,json-expr ,status-expr)
+         ,(cond
+           (inertia-expr `(laravel-coerce-response ,inertia-expr))
+           (html-expr `(let ((val ,html-expr))
+                         (if (laravel-response-p val)
+                             val
+                           (laravel-response-html val ,status-expr))))
+           (text-expr `(laravel-response-text ,text-expr ,status-expr))
+           (json-expr `(laravel-response-json ,json-expr ,status-expr))
+           (t '(laravel-make-response :status 204 :body "")))))))
+
+(cl-defun laravel-respond-mutation (data &key (status 200) redirect route route-params flash req)
+  "Return JSON DATA (STATUS) for API requests, or flash & redirect for Web."
+  (let ((r (or req laravel-current-request)))
+    (if (and r (laravel-request-wants-json-p r))
+        (if (= status 204)
+            (laravel-make-response :status 204 :body "")
+          (laravel-response-json data status))
+      (when (and flash r)
+        (laravel-session-flash :status flash r))
+      (cond
+       (route (laravel-redirect-route route route-params))
+       (redirect (laravel-redirect redirect))
+       (t (laravel-redirect-back "/"))))))
+
+(defun laravel-respond-created (data &rest opts)
+  "Return 201 JSON DATA for API requests, or flash & redirect via OPTS."
+  (apply #'laravel-respond-mutation data :status 201 opts))
+
+(defun laravel-respond-updated (data &rest opts)
+  "Return 200 JSON DATA for API requests, or flash & redirect via OPTS."
+  (apply #'laravel-respond-mutation data :status 200 opts))
+
+(defun laravel-respond-deleted (&rest opts)
+  "Return 204 No Content for API requests, or flash & redirect via OPTS."
+  (apply #'laravel-respond-mutation nil :status 204 opts))
+
 (provide 'laravel-middleware)
 ;;; laravel-middleware.el ends here

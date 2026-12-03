@@ -192,6 +192,21 @@ OPTS supports:
   (laravel-test-post uri body client '(("Accept" . "application/json")
                                        ("Content-Type" . "application/json"))))
 
+(defun laravel-test-put-json (uri &optional body client)
+  "Send a PUT JSON request to URI with BODY."
+  (laravel-test-put uri body client '(("Accept" . "application/json")
+                                      ("Content-Type" . "application/json"))))
+
+(defun laravel-test-patch-json (uri &optional body client)
+  "Send a PATCH JSON request to URI with BODY."
+  (laravel-test-patch uri body client '(("Accept" . "application/json")
+                                        ("Content-Type" . "application/json"))))
+
+(defun laravel-test-delete-json (uri &optional body client)
+  "Send a DELETE JSON request to URI with BODY."
+  (laravel-test-delete uri body client '(("Accept" . "application/json")
+                                         ("Content-Type" . "application/json"))))
+
 (defun laravel-test-build-multipart (fields files &optional boundary)
   "Build an RFC 7578 multipart payload from FIELDS and FILES.
 FIELDS is an alist of `(NAME . VALUE)'.  FILES is a list of plists

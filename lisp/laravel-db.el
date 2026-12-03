@@ -392,6 +392,8 @@ Supports 3-arg (=) and 4-arg `(laravel-where qb col op val)' forms."
          (nullable (plist-get opts :nullable))
          (unique (plist-get opts :unique))
          (pk (plist-get opts :primary-key))
+         (refs (plist-get opts :references))
+         (cascade (plist-get opts :cascade-on-delete))
          (default-val (plist-get opts :default))
          (has-default (plist-member opts :default))
          (parts (list col sql-type)))
@@ -408,6 +410,12 @@ Supports 3-arg (=) and 4-arg `(laravel-where qb col op val)' forms."
                                                ((eq default-val :json-false) "0")
                                                (t (format "'%s'"
                                                           (replace-regexp-in-string "'" "''" (format "%s" default-val))))))))))
+    (when refs
+      (let ((ref-tbl (laravel--quote-ident (if (consp refs) (car refs) refs)))
+            (ref-col (laravel--quote-ident (or (and (consp refs) (cadr refs)) 'id))))
+        (setq parts (append parts (list (format "REFERENCES %s(%s)" ref-tbl ref-col))))
+        (when cascade
+          (setq parts (append parts '("ON DELETE CASCADE"))))))
     (setf (laravel-blueprint-columns bp)
           (append (laravel-blueprint-columns bp) (list (string-join parts " "))))
     bp))
@@ -495,6 +503,94 @@ Supports 3-arg (=) and 4-arg `(laravel-where qb col op val)' forms."
 (defun laravel-migration-entry (name up-fn &optional down-fn)
   "Construct a migration plist with NAME, UP-FN, and optional DOWN-FN."
   (list :name name :up up-fn :down down-fn))
+
+(defun laravel--quote-bp-opts (opts)
+  "Quote bare symbol/list `:references' target inside blueprint OPTS."
+  (let ((res nil)
+        (cur opts))
+    (while cur
+      (let ((k (car cur))
+            (v (cadr cur)))
+        (push k res)
+        (if (and (eq k :references)
+                 (or (and (symbolp v) (not (keywordp v)) (not (booleanp v)))
+                     (and (consp v) (not (eq (car v) 'quote)))))
+            (push `',v res)
+          (push v res)))
+      (setq cur (cddr cur)))
+    (nreverse res)))
+
+(defun laravel--expand-blueprint-col (bp-sym form)
+  "Expand declarative column spec FORM against blueprint symbol BP-SYM."
+  (pcase form
+    (`(id) `(laravel-bp-id ,bp-sym))
+    (`(id ,col) `(laravel-bp-id ,bp-sym ',col))
+    (`(timestamps) `(laravel-bp-timestamps ,bp-sym))
+    (`(remember-token) `(laravel-bp-remember-token ,bp-sym))
+    (`(soft-deletes) `(laravel-bp-soft-deletes ,bp-sym))
+    (`(soft-deletes ,col) `(laravel-bp-soft-deletes ,bp-sym ',col))
+    (`(,(and kind (or 'string 'text 'integer 'boolean 'timestamp 'foreign-id))
+       ,col . ,opts)
+     `(,(intern (format "laravel-bp-%s" kind))
+       ,bp-sym ',col ,@(laravel--quote-bp-opts opts)))
+    (_ form)))
+
+(defmacro laravel-create-table (table &rest columns)
+  "Create TABLE using declarative S-expression COLUMNS specs."
+  (declare (indent 1))
+  (let ((bp-sym (gensym "table-")))
+    `(laravel-schema-create ',table
+       (lambda (,bp-sym)
+         ,@(mapcar (lambda (c) (laravel--expand-blueprint-col bp-sym c))
+                   columns)))))
+
+(defmacro laravel-alter-table (table &rest columns)
+  "Alter TABLE by adding declarative S-expression COLUMNS specs."
+  (declare (indent 1))
+  (let ((bp-sym (gensym "table-")))
+    `(laravel-schema-table ',table
+       (lambda (,bp-sym)
+         ,@(mapcar (lambda (c) (laravel--expand-blueprint-col bp-sym c))
+                   columns)))))
+
+(defun laravel--expand-migration-step (step)
+  "Expand migration STEP `(NAME . OPS)' into a `laravel-migration-entry' form."
+  (let ((name (car step))
+        (ops (cdr step)))
+    (if (keywordp (car ops))
+        (let ((up-form (plist-get ops :up))
+              (down-form (plist-get ops :down)))
+          `(laravel-migration-entry
+            ,name
+            (lambda () ,up-form)
+            ,(when down-form `(lambda () ,down-form))))
+      (let ((up-forms nil)
+            (down-forms nil))
+        (dolist (op ops)
+          (pcase op
+            (`(,(or 'create-table 'create) ,tbl . ,cols)
+             (push `(laravel-create-table ,tbl ,@cols) up-forms)
+             (push `(laravel-schema-drop-if-exists ',tbl) down-forms))
+            (`(,(or 'alter-table 'alter) ,tbl . ,cols)
+             (push `(laravel-alter-table ,tbl ,@cols) up-forms))
+            (`(,(or 'drop-table 'drop) ,tbl)
+             (push `(laravel-schema-drop-if-exists ',tbl) up-forms))
+            (`(session-table)
+             (push '(laravel-session-create-table) up-forms)
+             (push '(laravel-schema-drop-if-exists 'sessions) down-forms))
+            (_
+             (push op up-forms))))
+        `(laravel-migration-entry
+          ,name
+          (lambda () ,@(nreverse up-forms))
+          ,(when down-forms `(lambda () ,@down-forms)))))))
+
+(defmacro laravel-defmigrations (fn-name &rest steps)
+  "Define function FN-NAME returning declarative reversible migration STEPS."
+  (declare (indent 1))
+  `(defun ,fn-name ()
+     ,(format "Return ordered migrations defined by `%s'." fn-name)
+     (list ,@(mapcar #'laravel--expand-migration-step steps))))
 
 (defun laravel-migrate (&optional app)
   "Run all pending migrations registered on APP. Returns list of executed names."

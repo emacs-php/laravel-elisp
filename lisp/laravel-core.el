@@ -273,6 +273,52 @@
   (let ((base (laravel-app-base-path (laravel-app app))))
     (expand-file-name relative base)))
 
+(defun laravel-non-blank (val &optional default)
+  "Trim string VAL and return DEFAULT when VAL is nil or blank."
+  (let ((trimmed (and (stringp val) (string-trim val))))
+    (cond
+     ((null val) default)
+     ((stringp val) (if (string-empty-p trimmed) default trimmed))
+     (t val))))
+
+(defun laravel--plist-fetch (plist kw snake-kw default)
+  "Fetch KW or SNAKE-KW from PLIST, returning DEFAULT if missing or nil."
+  (let ((v1 (plist-get plist kw))
+        (v2 (and snake-kw (plist-get plist snake-kw))))
+    (cond
+     ((not (null v1)) v1)
+     ((not (null v2)) v2)
+     (t default))))
+
+(defmacro laravel-let-plist (bindings plist-expr &rest body)
+  "Bind variables in BINDINGS from PLIST-EXPR and evaluate BODY.
+Each binding may be `SYM', `(SYM DEFAULT)', or `(SYM :KEY DEFAULT)'."
+  (declare (indent 2) (debug (sexp form body)))
+  (let ((pl-sym (gensym "plist-")))
+    `(let* ((,pl-sym ,plist-expr)
+            ,@(mapcar
+               (lambda (b)
+                 (cond
+                  ((symbolp b)
+                   (let* ((name (symbol-name b))
+                          (kw (intern (concat ":" name)))
+                          (skw (intern (concat ":" (replace-regexp-in-string "-" "_" name)))))
+                     `(,b (laravel--plist-fetch ,pl-sym ,kw ,(unless (eq kw skw) skw) nil))))
+                  ((and (consp b) (= (length b) 2) (keywordp (cadr b)))
+                   `(,(car b) (laravel--plist-fetch ,pl-sym ,(cadr b) nil nil)))
+                  ((and (consp b) (= (length b) 2))
+                   (let* ((sym (car b))
+                          (def (cadr b))
+                          (name (symbol-name sym))
+                          (kw (intern (concat ":" name)))
+                          (skw (intern (concat ":" (replace-regexp-in-string "-" "_" name)))))
+                     `(,sym (laravel--plist-fetch ,pl-sym ,kw ,(unless (eq kw skw) skw) ,def))))
+                  ((and (consp b) (>= (length b) 3))
+                   `(,(car b) (laravel--plist-fetch ,pl-sym ,(nth 1 b) nil ,(nth 2 b))))
+                  (t b)))
+               bindings))
+       ,@body)))
+
 ;;; Logging
 
 (defun laravel-log (level fmt &rest args)

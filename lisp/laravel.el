@@ -35,6 +35,7 @@
 (require 'laravel-async)
 (require 'laravel-storage)
 (require 'laravel-broadcast)
+(require 'laravel-handler)
 (require 'laravel-console)
 
 ;;; Application configuration & booting
@@ -153,6 +154,78 @@ Options:
           (funcall boot-opt app)))
       (setf (laravel-app-booted app) t)))
   app)
+
+;;; Declarative Application Bootstrap (`laravel-defapp')
+
+(defun laravel-resolve-app-root (&optional file)
+  "Resolve application root directory from FILE (e.g. `bootstrap/app.el')."
+  (let* ((f (or file load-file-name buffer-file-name default-directory))
+         (dir (if (file-directory-p f)
+                  (file-name-as-directory (expand-file-name f))
+                (file-name-directory (expand-file-name f))))
+         (folder (file-name-nondirectory (directory-file-name dir))))
+    (if (string= folder "bootstrap")
+        (file-name-directory (directory-file-name dir))
+      dir)))
+
+(defun laravel-load-modules (root-dir modules)
+  "Load relative Lisp MODULES list under ROOT-DIR."
+  (dolist (mod modules)
+    (let* ((rel (if (string-suffix-p ".el" mod) mod (concat mod ".el")))
+           (abs (expand-file-name rel root-dir)))
+      (load abs nil t))))
+
+(defmacro laravel-defapp (prefix &rest opts)
+  "Define `<PREFIX>-app-root-dir', `<PREFIX>-app-configure',
+`<PREFIX>-app-create', and `<PREFIX>-test-app' from OPTS plist.
+Recognizes `:load' (list of relative module paths to load before wiring)
+and forwards remaining options to `laravel-configure'."
+  (declare (indent 1))
+  (let* ((p (symbol-name prefix))
+         (root-sym (intern (format "%s-app-root-dir" p)))
+         (cfg-fn (intern (format "%s-app-configure" p)))
+         (create-fn (intern (format "%s-app-create" p)))
+         (test-fn (intern (format "%s-test-app" p)))
+         (raw-mods (plist-get opts :load))
+         (mods (if (and (consp raw-mods) (eq (car raw-mods) 'quote))
+                   (cadr raw-mods)
+                 raw-mods))
+         (db-opt (plist-get opts :db-database))
+         (pass-opts nil)
+         (cur opts))
+    (while cur
+      (let ((k (car cur))
+            (v (cadr cur)))
+        (unless (memq k '(:load :db-database))
+          (push k pass-opts)
+          (push v pass-opts)))
+      (setq cur (cddr cur)))
+    (setq pass-opts (nreverse pass-opts))
+    `(progn
+       (defconst ,root-sym (laravel-resolve-app-root)
+         ,(format "Root directory of the `%s' application." p))
+       ,@(when mods
+           `((laravel-load-modules ,root-sym ',mods)))
+       (defun ,cfg-fn (&rest extra-opts)
+         ,(format "Configure and return a `laravel-app' for `%s'." p)
+         (apply #'laravel-configure
+                (append
+                 extra-opts
+                 (list :base-path ,root-sym
+                       ,@(when db-opt
+                           `(:db-database (or (getenv "DB_DATABASE") ,db-opt)))
+                       ,@pass-opts))))
+       (defun ,create-fn (&rest extra-opts)
+         ,(format "Create and boot the `%s' application." p)
+         (let ((app (apply #',cfg-fn extra-opts)))
+           (setq laravel-current-app app)
+           (laravel-boot app)))
+       (defun ,test-fn (&rest extra-opts)
+         ,(format "Create an in-memory test `laravel-app' for `%s'." p)
+         (apply #',cfg-fn
+                (append extra-opts
+                        (list :env "testing" :db-database ":memory:"))))
+       (provide ',(intern (format "%s-bootstrap" p))))))
 
 ;;; Request Dispatch Lifecycle
 

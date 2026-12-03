@@ -232,5 +232,92 @@
     (should (equal (plist-get parsed :status) "ok"))
     (should (= (plist-get parsed :count) 2))))
 
+(ert-deftest test-let-plist-and-validation-trim-default ()
+  (let ((pl '(:id 7 :title "Hi" :count 0 :bio nil)))
+    (laravel-let-plist (id
+                        (title "Fallback")
+                        (count 99)
+                        (bio "N/A")
+                        (missing "Default")
+                        (aliased :title "None"))
+        pl
+      (should (= id 7))
+      (should (equal title "Hi"))
+      ;; 0 is preserved, while nil (SQL NULL) and missing keys use defaults
+      (should (= count 0))
+      (should (equal bio "N/A"))
+      (should (equal missing "Default"))
+      (should (equal aliased "Hi"))))
+  (let ((validated (laravel-validate
+                    '(:name "   " :title "  Clean Title  ")
+                    '((name :nullable :string :trim (:default "Anonymous"))
+                      (title :required :string :trim)))))
+    (should (equal (plist-get validated :name) "Anonymous"))
+    (should (equal (plist-get validated :title) "Clean Title"))))
+
+(laravel-defmigrations test--sample-migrations
+  ("9999_01_01_000001_create_tags_and_taggables"
+   (create-table tags
+     (id)
+     (string slug :unique t)
+     (timestamps))
+   (create-table taggables
+     (id)
+     (foreign-id tag_id :references (tags id) :cascade-on-delete t)
+     (integer post_id :index t))))
+
+(laravel-deftest test-defmigrations-and-reversible-down ()
+  (setf (laravel-app-migrations (laravel-app))
+        (append (laravel-app-migrations (laravel-app))
+                (test--sample-migrations)))
+  (laravel-migrate)
+  (should (laravel-schema-has-table-p 'tags))
+  (should (laravel-schema-has-table-p 'taggables))
+  (let ((rolled (laravel-migrate-rollback)))
+    (should (member "9999_01_01_000001_create_tags_and_taggables" rolled))
+    (should-not (laravel-schema-has-table-p 'taggables))
+    (should-not (laravel-schema-has-table-p 'tags))))
+
+(laravel-defhandler test--scoped-post-update (req)
+  "Test handler exercising route-models, belongs-to, validate, and bind."
+  (:route-models ((owner user :param "user")
+                  (item post :param "post" :belongs-to (owner :user_id)))
+   :validate ((title :required :string :trim (:max 80)))
+   :bind ((new-title :title)))
+  (let ((updated (post-update (plist-get item :id) (list :title new-title))))
+    (laravel-respond-updated updated
+                             :req req
+                             :redirect (format "/users/%d" (plist-get owner :id))
+                             :flash "Saved.")))
+
+(laravel-deftest test-defhandler-and-respond-helpers ()
+  (let ((html-called nil))
+    (laravel-routes :api
+      (GET "/test-respond"
+           (lambda (req)
+             (laravel-respond
+               :req req
+               :json '(:ok t)
+               :html (progn (setq html-called t) "<h1>HTML</h1>"))))
+      (PUT "/test-users/{user}/posts/{post}" #'test--scoped-post-update))
+    ;; JSON request should NOT evaluate lazy :html branch
+    (laravel-assert-ok (laravel-test-get-json "/api/test-respond"))
+    (should-not html-called))
+  (let* ((alice (laravel-factory 'user :state '(:name "Alice" :email "a@example.com")))
+         (bob (laravel-factory 'user :state '(:name "Bob" :email "b@example.com")))
+         (p1 (post-create (list :user_id (plist-get alice :id) :title "Old" :body "Body" :votes 0))))
+    ;; Belongs-to mismatch automatically returns 404
+    (laravel-assert-status
+     (laravel-test-put-json
+      (format "/api/test-users/%d/posts/%d" (plist-get bob :id) (plist-get p1 :id))
+      '(:title "Hijack"))
+     404)
+    ;; Matching owner trims input, updates post, and negotiates JSON response
+    (let ((res (laravel-test-put-json
+                (format "/api/test-users/%d/posts/%d" (plist-get alice :id) (plist-get p1 :id))
+                '(:title "  Fresh Title  "))))
+      (laravel-assert-ok res)
+      (laravel-assert-json res '(:title "Fresh Title")))))
+
 (provide 'core-test)
 ;;; core-test.el ends here

@@ -231,29 +231,29 @@
 
 ;;; Code:
 
-(require 'laravel-core)
-(require 'laravel-http)
-(require 'laravel-inertia)
+(require 'laravel)
 
-(defun app-%s-index (_req)
+(laravel-defhandler app-%s-index (req)
   \"Display a listing of %s.\"
-  (laravel-response-json (list :data nil)))
+  (laravel-respond
+    :req req
+    :json (list :data nil)))
 
-(defun app-%s-show (req)
+(laravel-defhandler app-%s-show (req)
   \"Display a single %s resource.\"
   (laravel-response-json (list :id (laravel-request-param 'id req))))
 
-(defun app-%s-store (_req)
+(laravel-defhandler app-%s-store (req)
   \"Store a newly created %s.\"
-  (laravel-response-json (list :created t) 201))
+  (laravel-respond-created (list :created t) :req req))
 
-(defun app-%s-update (_req)
+(laravel-defhandler app-%s-update (req)
   \"Update the specified %s.\"
-  (laravel-response-json (list :updated t)))
+  (laravel-respond-updated (list :updated t) :req req))
 
-(defun app-%s-destroy (_req)
+(laravel-defhandler app-%s-destroy (req)
   \"Remove the specified %s.\"
-  (laravel-make-response :status 204 :body \"\"))
+  (laravel-respond-deleted :req req))
 
 (provide 'app-handler-%s)
 ;;; %s.el ends here
@@ -273,20 +273,14 @@
 
 (require 'laravel-db)
 
-(defun migration-%s ()
-  \"Return migration entry for %s.\"
-  (laravel-migration-entry
-   %S
-   (lambda ()
-     ;; (laravel-schema-create 'table (lambda (table) (laravel-bp-id table)))
-     )
-   (lambda ()
-     ;; (laravel-schema-drop-if-exists 'table)
-     )))
+(laravel-defmigrations migration-%s
+  (%S
+   ;; (create-table items (id) (string title) (timestamps))
+   ))
 
 (provide 'migration-%s)
 ;;; %s.el ends here
-" slug snake (replace-regexp-in-string "_" "-" slug) snake slug
+" slug snake (replace-regexp-in-string "_" "-" slug) slug
 (replace-regexp-in-string "_" "-" slug) slug))))
 
 (laravel-defcommand "make:command" "Generate a new Artisan command" (&optional name)

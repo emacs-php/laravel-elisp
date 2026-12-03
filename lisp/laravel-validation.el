@@ -221,11 +221,18 @@ Returns a plist of validated fields, or signals `laravel-validation-error'."
              (val (or (laravel--lookup-plist-or-alist data field)
                       (and (laravel-request-p source)
                            (laravel-request-file field-name source))))
+             (trim-p (memq :trim rule-list))
+             (default-rule (cl-find-if (lambda (r) (and (consp r) (eq (car r) :default)))
+                                       rule-list))
              (nullable-p (memq :nullable rule-list))
              (field-errs nil)
-             (cur-val val))
-        (if (and nullable-p (laravel--blank-p cur-val))
-            (setq validated (plist-put validated kw nil))
+             (cur-val (if (and trim-p (stringp val)) (string-trim val) val)))
+        (cond
+         ((and default-rule (laravel--blank-p cur-val))
+          (setq validated (plist-put validated kw (cadr default-rule))))
+         ((and nullable-p (laravel--blank-p cur-val))
+          (setq validated (plist-put validated kw nil)))
+         (t
           (dolist (rule rule-list)
             (let ((res (laravel--rule-check field-name cur-val rule data)))
               (if (car res)
@@ -233,7 +240,7 @@ Returns a plist of validated fields, or signals `laravel-validation-error'."
                 (push (cdr res) field-errs))))
           (if field-errs
               (push (cons field-name (nreverse field-errs)) errors)
-            (setq validated (plist-put validated kw cur-val))))))
+            (setq validated (plist-put validated kw cur-val)))))))
     (if errors
         (signal 'laravel-validation-error
                 (list 422 (nreverse errors) nil))
