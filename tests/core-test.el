@@ -123,5 +123,50 @@
         (should-not (string-match-p "sensitive-api-token" ct))
         (should-error (laravel-decrypt-string (concat ct "x")) :type 'laravel-error)))))
 
+(laravel-defmodel note
+  :table "notes"
+  :soft-deletes t
+  :scopes `((pinned . ,(lambda (qb) (laravel-where qb 'pinned 1))))
+  :hooks (list :creating (lambda (attrs)
+                           (plist-put (copy-sequence attrs)
+                                      :slug (laravel-slug (plist-get attrs :title))))))
+
+(laravel-deftest test-soft-deletes-scopes-hooks-and-schema-alter ()
+  (laravel-schema-create 'notes
+    (lambda (table)
+      (laravel-bp-id table)
+      (laravel-bp-string table 'title)
+      (laravel-bp-string table 'slug)
+      (laravel-bp-boolean table 'pinned :default 0)
+      (laravel-bp-timestamps table)
+      (laravel-bp-soft-deletes table)))
+  ;; Alter table via laravel-schema-table
+  (laravel-schema-table 'notes
+    (lambda (table)
+      (laravel-bp-string table 'category :nullable t)))
+  (let ((n1 (note-create '(:title "Emacs Note" :pinned 1 :category "dev")))
+        (n2 (note-create '(:title "Normal Note" :pinned 0))))
+    ;; :creating hook generated slug
+    (should (equal (plist-get n1 :slug) "emacs-note"))
+    (should (equal (plist-get n1 :category) "dev"))
+    ;; Named scope
+    (should (= (length (laravel-get (laravel-scope (note-query) 'pinned))) 1))
+    ;; Soft delete hides n2 from default queries
+    (note-delete n2)
+    (should (= (laravel-count (note-query)) 1))
+    (should (= (laravel-count (laravel-with-trashed (note-query))) 2))
+    (should (= (laravel-count (laravel-only-trashed (note-query))) 1))
+    ;; Restore brings n2 back
+    (laravel-model-restore 'note n2)
+    (should (= (laravel-count (note-query)) 2))
+    ;; Force delete permanently removes n2
+    (laravel-model-force-delete 'note n2)
+    (should (= (laravel-count (laravel-with-trashed (note-query))) 1))
+    ;; first-or-create and update-or-create
+    (let ((found (laravel-model-first-or-create 'note '(:slug "emacs-note") '(:title "Ignored"))))
+      (should (= (plist-get found :id) (plist-get n1 :id))))
+    (let ((upserted (laravel-model-update-or-create 'note '(:slug "emacs-note") '(:title "Updated Note"))))
+      (should (equal (plist-get upserted :title) "Updated Note")))))
+
 (provide 'core-test)
 ;;; core-test.el ends here

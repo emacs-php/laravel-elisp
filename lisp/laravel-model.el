@@ -27,10 +27,13 @@
   (primary-key 'id)
   (route-key 'id)
   (timestamps t)
+  (soft-deletes nil)
   (hidden nil)
   (fillable nil)
   (casts nil)
-  (relations nil))
+  (relations nil)
+  (scopes nil)
+  (hooks nil))
 
 (defvar laravel--registered-models (make-hash-table :test 'eq)
   "Global registry of `laravel-model-meta' definitions.")
@@ -88,19 +91,20 @@
 
 (defmacro laravel-defmodel (name &rest opts)
   "Declare an Eloquent-style model NAME with keyword OPTS.
-Supported options: `:table', `:primary-key', `:route-key', `:timestamps',
-`:hidden', `:fillable', `:relations'.
-Generates idiomatic helpers `<name>-query', `<name>-find', `<name>-find-or-fail',
-`<name>-all', `<name>-create', `<name>-update', `<name>-delete', `<name>-save'."
+Options: `:table', `:primary-key', `:route-key', `:timestamps',
+`:soft-deletes', `:hidden', `:fillable', `:relations', `:scopes', `:hooks'."
   (declare (indent 1))
   (let* ((table (or (plist-get opts :table)
                     (laravel-pluralize (laravel-symbol-to-snake name))))
          (pk (or (plist-get opts :primary-key) 'id))
          (rk (or (plist-get opts :route-key) pk))
          (ts (if (plist-member opts :timestamps) (plist-get opts :timestamps) t))
+         (sd (plist-get opts :soft-deletes))
          (hidden (plist-get opts :hidden))
          (fillable (plist-get opts :fillable))
          (relations (plist-get opts :relations))
+         (scopes (plist-get opts :scopes))
+         (hooks (plist-get opts :hooks))
          (s (symbol-name name)))
     `(progn
        (puthash ',name
@@ -110,9 +114,12 @@ Generates idiomatic helpers `<name>-query', `<name>-find', `<name>-find-or-fail'
                  :primary-key ',pk
                  :route-key ',rk
                  :timestamps ,ts
+                 :soft-deletes ,sd
                  :hidden ,hidden
                  :fillable ,fillable
-                 :relations ,relations)
+                 :relations ,relations
+                 :scopes ,scopes
+                 :hooks ,hooks)
                 laravel--registered-models)
        (defun ,(intern (format "%s-query" s)) ()
          ,(format "Start a query builder for `%s' records." s)
@@ -142,10 +149,41 @@ Generates idiomatic helpers `<name>-query', `<name>-find', `<name>-find-or-fail'
 
 ;;; Model CRUD & Querying
 
+(defun laravel--run-model-hook (meta hook-kw payload)
+  "Run HOOK-KW from META's `:hooks' plist with PAYLOAD and return result."
+  (let ((fn (plist-get (laravel-model-meta-hooks meta) hook-kw)))
+    (if fn (funcall fn payload) payload)))
+
 (defun laravel-model-query (model-sym)
   "Create a query builder bound to MODEL-SYM."
-  (let ((meta (laravel--get-model-meta model-sym)))
-    (laravel-table (laravel-model-meta-table meta) model-sym)))
+  (let* ((meta (laravel--get-model-meta model-sym))
+         (qb (laravel-table (laravel-model-meta-table meta) model-sym)))
+    (when (laravel-model-meta-soft-deletes meta)
+      (setf (laravel-query-builder-soft-delete-col qb) "deleted_at"))
+    qb))
+
+(defun laravel-with-trashed (qb)
+  "Include soft-deleted records in query builder QB."
+  (let ((copy (laravel--copy-qb qb)))
+    (setf (laravel-query-builder-trashed-mode copy) 'with)
+    copy))
+
+(defun laravel-only-trashed (qb)
+  "Restrict query builder QB to only soft-deleted records."
+  (let ((copy (laravel--copy-qb qb)))
+    (setf (laravel-query-builder-trashed-mode copy) 'only)
+    copy))
+
+(defun laravel-scope (qb scope-name &rest args)
+  "Apply named scope SCOPE-NAME with ARGS to model query builder QB."
+  (let* ((model-sym (laravel-query-builder-model qb))
+         (meta (laravel--get-model-meta model-sym))
+         (scopes (laravel-model-meta-scopes meta))
+         (pair (or (assq scope-name scopes)
+                   (signal 'laravel-error
+                           (list (format "Scope `%s' not defined on `%s'"
+                                         scope-name model-sym))))))
+    (apply (cdr pair) qb args)))
 
 (defun laravel-model-find (model-sym id)
   "Find MODEL-SYM record by primary key ID."
@@ -165,30 +203,36 @@ Generates idiomatic helpers `<name>-query', `<name>-find', `<name>-find-or-fail'
   (laravel-get (laravel-model-query model-sym)))
 
 (defun laravel-model-create (model-sym attrs)
-  "Insert a new MODEL-SYM record with ATTRS plist and return the created record."
+  "Insert a new MODEL-SYM record from ATTRS plist and return it."
   (let* ((meta (laravel--get-model-meta model-sym))
-         (data (laravel--normalize-attrs attrs))
+         (data (laravel--run-model-hook
+                meta :creating (laravel--normalize-attrs attrs)))
          (now (laravel-now-sql)))
     (when (laravel-model-meta-timestamps meta)
       (unless (plist-member data :created_at)
         (setq data (plist-put data :created_at now)))
       (unless (plist-member data :updated_at)
         (setq data (plist-put data :updated_at now))))
-    (let ((id (laravel-insert (laravel-model-query model-sym) data)))
-      (laravel-model-find model-sym id))))
+    (let* ((id (laravel-insert (laravel-model-query model-sym) data))
+           (created (laravel-model-find model-sym id)))
+      (laravel--run-model-hook meta :created created)
+      created)))
 
 (defun laravel-model-update (model-sym record attrs)
-  "Update RECORD (or primary key ID) of MODEL-SYM with ATTRS plist and return fresh record."
+  "Update RECORD (or ID) of MODEL-SYM with ATTRS plist and return it."
   (let* ((meta (laravel--get-model-meta model-sym))
          (pk (laravel-model-meta-primary-key meta))
          (pk-kw (laravel--kw-for-col pk))
          (id (if (listp record) (plist-get record pk-kw) record))
-         (data (laravel--normalize-attrs attrs)))
+         (data (laravel--run-model-hook
+                meta :updating (laravel--normalize-attrs attrs))))
     (when (laravel-model-meta-timestamps meta)
       (unless (plist-member data :updated_at)
         (setq data (plist-put data :updated_at (laravel-now-sql)))))
     (laravel-update (laravel-where (laravel-model-query model-sym) pk id) data)
-    (laravel-model-find model-sym id)))
+    (let ((updated (laravel-model-find model-sym id)))
+      (laravel--run-model-hook meta :updated updated)
+      updated)))
 
 (defun laravel-model-save (model-sym record)
   "Persist RECORD of MODEL-SYM (updating if primary key exists, else inserting)."
@@ -202,15 +246,75 @@ Generates idiomatic helpers `<name>-query', `<name>-find', `<name>-find-or-fail'
       (laravel-model-create model-sym clean))))
 
 (defun laravel-model-delete (model-sym record-or-id)
-  "Delete RECORD-OR-ID of MODEL-SYM and return deleted row count."
+  "Delete RECORD-OR-ID of MODEL-SYM (soft-deleting if enabled)."
+  (let* ((meta (laravel--get-model-meta model-sym))
+         (pk (laravel-model-meta-primary-key meta))
+         (pk-kw (laravel--kw-for-col pk))
+         (id (if (listp record-or-id) (plist-get record-or-id pk-kw) record-or-id))
+         (target (if (listp record-or-id) record-or-id (laravel-model-find model-sym id)))
+         (qb (laravel-where (laravel-model-query model-sym) pk id)))
+    (when target (laravel--run-model-hook meta :deleting target))
+    (prog1 (if (laravel-model-meta-soft-deletes meta)
+               (laravel-update qb (list :deleted_at (laravel-now-sql)))
+             (laravel-delete qb))
+      (when target (laravel--run-model-hook meta :deleted target)))))
+
+(defun laravel-model-restore (model-sym record-or-id)
+  "Restore a soft-deleted RECORD-OR-ID of MODEL-SYM."
   (let* ((meta (laravel--get-model-meta model-sym))
          (pk (laravel-model-meta-primary-key meta))
          (pk-kw (laravel--kw-for-col pk))
          (id (if (listp record-or-id) (plist-get record-or-id pk-kw) record-or-id)))
-    (laravel-delete (laravel-where (laravel-model-query model-sym) pk id))))
+    (laravel-update
+     (laravel-with-trashed (laravel-where (laravel-model-query model-sym) pk id))
+     (list :deleted_at nil))
+    (laravel-model-find model-sym id)))
+
+(defun laravel-model-force-delete (model-sym record-or-id)
+  "Permanently delete RECORD-OR-ID of MODEL-SYM bypassing soft deletes."
+  (let* ((meta (laravel--get-model-meta model-sym))
+         (pk (laravel-model-meta-primary-key meta))
+         (pk-kw (laravel--kw-for-col pk))
+         (id (if (listp record-or-id) (plist-get record-or-id pk-kw) record-or-id)))
+    (laravel-delete
+     (laravel-with-trashed (laravel-where (laravel-model-query model-sym) pk id)))))
+
+(defun laravel-model-first-or-create (model-sym search-attrs &optional extra-attrs)
+  "Find first MODEL-SYM matching SEARCH-ATTRS, or create with merged EXTRA-ATTRS."
+  (let ((qb (laravel-model-query model-sym))
+        (norm-search (laravel--normalize-attrs search-attrs)))
+    (let ((cur norm-search))
+      (while cur
+        (setq qb (laravel-where qb (car cur) (cadr cur)))
+        (setq cur (cddr cur))))
+    (or (laravel-first qb)
+        (let ((merged (copy-sequence norm-search))
+              (cur (laravel--normalize-attrs extra-attrs)))
+          (while cur
+            (setq merged (plist-put merged (car cur) (cadr cur)))
+            (setq cur (cddr cur)))
+          (laravel-model-create model-sym merged)))))
+
+(defun laravel-model-update-or-create (model-sym search-attrs values-attrs)
+  "Find MODEL-SYM matching SEARCH-ATTRS and update with VALUES-ATTRS, or create."
+  (let ((qb (laravel-model-query model-sym))
+        (norm-search (laravel--normalize-attrs search-attrs)))
+    (let ((cur norm-search))
+      (while cur
+        (setq qb (laravel-where qb (car cur) (cadr cur)))
+        (setq cur (cddr cur))))
+    (let ((existing (laravel-first qb)))
+      (if existing
+          (laravel-model-update model-sym existing values-attrs)
+        (let ((merged (copy-sequence norm-search))
+              (cur (laravel--normalize-attrs values-attrs)))
+          (while cur
+            (setq merged (plist-put merged (car cur) (cadr cur)))
+            (setq cur (cddr cur)))
+          (laravel-model-create model-sym merged))))))
 
 (defun laravel-from-route (model-sym &optional param-name req)
-  "Resolve MODEL-SYM by route parameter PARAM-NAME (default MODEL-SYM) or abort 404."
+  "Resolve MODEL-SYM by route parameter PARAM-NAME (default MODEL-SYM)."
   (let* ((meta (laravel--get-model-meta model-sym))
          (pname (or param-name model-sym))
          (raw-val (laravel-request-param pname req))
@@ -367,7 +471,7 @@ Generates idiomatic helpers `<name>-query', `<name>-find', `<name>-find-or-fail'
 
 (defun laravel-factory (model-sym &rest opts)
   "Build or create records for MODEL-SYM using its registered factory.
-OPTS supports `:count' (integer), `:state' (plist or fn), and `:make' (non-nil skips DB)."
+OPTS supports `:count', `:state' (plist/fn), and `:make' (skip DB)."
   (let* ((def-fn (or (and laravel-current-app
                           (gethash model-sym (laravel-app-factories laravel-current-app)))
                      (gethash model-sym laravel--registered-factories)

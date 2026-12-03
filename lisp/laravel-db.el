@@ -118,7 +118,9 @@
   (limit-val nil)
   (offset-val nil)
   (eager-loads nil)
-  (with-counts nil))
+  (with-counts nil)
+  (soft-delete-col nil)
+  (trashed-mode 'exclude))
 
 (defun laravel-table (table &optional model)
   "Start a query builder for TABLE (symbol or string), optionally bound to MODEL."
@@ -145,7 +147,7 @@
 
 (defun laravel-where (qb col op-or-val &optional val)
   "Add AND WHERE clause for COL on QB.
-Supports 3-arg `(laravel-where qb col op-or-val)' (=) and 4-arg `(laravel-where qb col op val)'."
+Supports 3-arg (=) and 4-arg `(laravel-where qb col op val)' forms."
   (let* ((copy (laravel--copy-qb qb))
          (has-op (not (null val)))
          (op (if has-op (laravel--normalize-op op-or-val) "="))
@@ -253,10 +255,22 @@ Supports 3-arg `(laravel-where qb col op-or-val)' (=) and 4-arg `(laravel-where 
       (cons (concat " WHERE " (string-join (nreverse parts) ""))
             (nreverse params)))))
 
+(defun laravel--effective-wheres (qb)
+  "Return QB wheres including soft-delete constraint if configured."
+  (let ((wheres (laravel-query-builder-wheres qb))
+        (sd-col (laravel-query-builder-soft-delete-col qb))
+        (mode (laravel-query-builder-trashed-mode qb)))
+    (if (null sd-col)
+        wheres
+      (pcase mode
+        ('exclude (append wheres (list (list :bool 'AND :type 'null :col sd-col))))
+        ('only (append wheres (list (list :bool 'AND :type 'not-null :col sd-col))))
+        (_ wheres)))))
+
 (defun laravel--compile-select (qb)
   "Compile QB into `(SQL . PARAMS)'."
   (let* ((cols (string-join (laravel-query-builder-columns qb) ", "))
-         (where-pair (laravel--compile-wheres (laravel-query-builder-wheres qb)))
+         (where-pair (laravel--compile-wheres (laravel--effective-wheres qb)))
          (orders (laravel-query-builder-orders qb))
          (lim (laravel-query-builder-limit-val qb))
          (off (laravel-query-builder-offset-val qb))
@@ -271,7 +285,7 @@ Supports 3-arg `(laravel-where qb col op-or-val)' (=) and 4-arg `(laravel-where 
   "Function `(fn qb rows)' called after `laravel-get' to hydrate models/relations.")
 
 (defun laravel-get (qb)
-  "Execute SELECT on QB and return list of rows (hydrating model & relations if set)."
+  "Execute SELECT on QB and return rows (hydrating models if configured)."
   (let* ((compiled (laravel--compile-select qb))
          (rows (laravel-db-select (car compiled) (cdr compiled))))
     (if (and (laravel-query-builder-model qb) laravel-post-query-hook)
@@ -289,7 +303,7 @@ Supports 3-arg `(laravel-where qb col op-or-val)' (=) and 4-arg `(laravel-where 
 
 (defun laravel-count (qb)
   "Return the number of matching rows for QB."
-  (let* ((where-pair (laravel--compile-wheres (laravel-query-builder-wheres qb)))
+  (let* ((where-pair (laravel--compile-wheres (laravel--effective-wheres qb)))
          (sql (concat (format "SELECT COUNT(*) AS aggregate FROM %s"
                               (laravel-query-builder-table qb))
                       (car where-pair)))
@@ -301,7 +315,7 @@ Supports 3-arg `(laravel-where qb col op-or-val)' (=) and 4-arg `(laravel-where 
   (> (laravel-count qb) 0))
 
 (defun laravel-paginate (qb &optional per-page page)
-  "Paginate QB returning `(:data ... :total ... :per_page ... :current_page ... :last_page ...)'."
+  "Paginate QB returning a plist of `:data', `:total', and page metadata."
   (let* ((pp (max 1 (or per-page 15)))
          (pg (max 1 (or page 1)))
          (total (laravel-count qb))
@@ -339,7 +353,7 @@ Supports 3-arg `(laravel-where qb col op-or-val)' (=) and 4-arg `(laravel-where 
       (push (format "%s = ?" (laravel--quote-ident (car cur))) sets)
       (push (cadr cur) params)
       (setq cur (cddr cur)))
-    (let* ((where-pair (laravel--compile-wheres (laravel-query-builder-wheres qb)))
+    (let* ((where-pair (laravel--compile-wheres (laravel--effective-wheres qb)))
            (sql (concat (format "UPDATE %s SET %s"
                                 (laravel-query-builder-table qb)
                                 (string-join (nreverse sets) ", "))
@@ -348,7 +362,7 @@ Supports 3-arg `(laravel-where qb col op-or-val)' (=) and 4-arg `(laravel-where 
 
 (defun laravel-delete (qb)
   "Delete rows matching QB and return affected row count."
-  (let* ((where-pair (laravel--compile-wheres (laravel-query-builder-wheres qb)))
+  (let* ((where-pair (laravel--compile-wheres (laravel--effective-wheres qb)))
          (sql (concat (format "DELETE FROM %s" (laravel-query-builder-table qb))
                       (car where-pair))))
     (laravel-db-execute sql (cdr where-pair))))
@@ -425,6 +439,10 @@ Supports 3-arg `(laravel-where qb col op-or-val)' (=) and 4-arg `(laravel-where 
   "Add foreign ID INTEGER column COL with OPTS to BP."
   (apply #'laravel--bp-add-column bp col "INTEGER" opts))
 
+(defun laravel-bp-soft-deletes (bp &optional col)
+  "Add nullable `deleted_at' (or COL) timestamp column to BP."
+  (laravel-bp-timestamp bp (or col 'deleted_at) :nullable t))
+
 (defun laravel-schema-create (table fn)
   "Create TABLE by invoking FN with a `laravel-blueprint'."
   (let* ((tbl (laravel--quote-ident table))
@@ -434,6 +452,14 @@ Supports 3-arg `(laravel-where qb col op-or-val)' (=) and 4-arg `(laravel-where 
                        tbl
                        (string-join (laravel-blueprint-columns bp) ", "))))
       (laravel-db-execute sql))))
+
+(defun laravel-schema-table (table fn)
+  "Alter existing TABLE by adding columns defined by FN on a blueprint."
+  (let* ((tbl (laravel--quote-ident table))
+         (bp (laravel--make-blueprint :table tbl)))
+    (funcall fn bp)
+    (dolist (col-def (laravel-blueprint-columns bp))
+      (laravel-db-execute (format "ALTER TABLE %s ADD COLUMN %s" tbl col-def)))))
 
 (defun laravel-schema-drop-if-exists (table)
   "Drop TABLE if it exists."
