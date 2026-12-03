@@ -219,5 +219,18 @@
                      1)))
       (delete-directory tmp-dir t))))
 
+(ert-deftest test-json-list-of-plists-encoding ()
+  (let* ((one (laravel-json-encode (list :items (list (list :id 1 :title "Solo")))))
+         (parsed (json-parse-string one :object-type 'plist :array-type 'list))
+         (items (plist-get parsed :items)))
+    (should (listp items))
+    (should (= (length items) 1))
+    (should (equal (plist-get (car items) :title) "Solo")))
+  ;; True symbol-keyed alist still encodes as JSON object
+  (let* ((obj (laravel-json-encode '((status . "ok") (count . 2))))
+         (parsed (json-parse-string obj :object-type 'plist)))
+    (should (equal (plist-get parsed :status) "ok"))
+    (should (= (plist-get parsed :count) 2))))
+
 (provide 'core-test)
 ;;; core-test.el ends here

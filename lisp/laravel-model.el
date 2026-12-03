@@ -83,9 +83,11 @@
   "Serialize model RECORD-OR-LIST stripping hidden and internal keys."
   (cond
    ((null record-or-list) nil)
+   ((and (consp record-or-list) (not (proper-list-p record-or-list)))
+    (cons (car record-or-list) (laravel-model-serialize (cdr record-or-list))))
    ((and (listp record-or-list) (keywordp (car record-or-list)))
     (laravel--strip-internal record-or-list))
-   ((listp record-or-list)
+   ((proper-list-p record-or-list)
     (mapcar #'laravel-model-serialize record-or-list))
    (t record-or-list)))
 

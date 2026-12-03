@@ -241,9 +241,10 @@
           (puthash kname (laravel--normalize-for-json v) ht))
         (setq cur (cddr cur)))
       ht))
-   ;; Alist with string/symbol keys
+   ;; Alist with string/non-keyword-symbol keys (never treat list of plists as alist)
    ((and (listp val) (consp (car val))
-         (or (stringp (caar val)) (symbolp (caar val))))
+         (or (stringp (caar val))
+             (and (symbolp (caar val)) (not (keywordp (caar val))))))
     (let ((ht (make-hash-table :test 'equal)))
       (dolist (pair val)
         (let ((kname (if (symbolp (car pair))
