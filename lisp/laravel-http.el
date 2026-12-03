@@ -472,6 +472,15 @@
 (defvar laravel-server-dispatcher nil
   "Function `(fn app req)' called by server to produce `laravel-response'.")
 
+(defvar laravel-ws-upgrade-hook nil
+  "Function `(fn client app req leftover)' handling WebSocket upgrades.")
+
+(defvar laravel-ws-frame-hook nil
+  "Function `(fn client chunk)' handling incoming WebSocket frame bytes.")
+
+(defvar laravel-ws-close-hook nil
+  "Function `(fn client)' called when a WebSocket client disconnects.")
+
 (defun laravel-stop-server ()
   "Stop the running `laravel-server-process' if active."
   (interactive)
@@ -501,24 +510,38 @@ When BLOCKING is non-nil (e.g. CLI batch mode), pump the Emacs event loop."
                    (set-process-coding-system client 'binary 'binary)
                    (process-put client 'laravel-buffer "")
                    (process-put client 'laravel-app target-app))
+            :sentinel (lambda (client _event)
+                        (when (and (process-get client 'laravel-ws-active)
+                                   laravel-ws-close-hook
+                                   (not (process-live-p client)))
+                          (funcall laravel-ws-close-hook client)))
             :filter (lambda (client chunk)
-                      (let ((buf (concat (or (process-get client 'laravel-buffer) "") chunk)))
-                        (process-put client 'laravel-buffer buf)
-                        (when-let* ((req (laravel-parse-http-request
-                                         buf
-                                         (format "%s" (or (process-contact client :remote) "127.0.0.1")))))
-                          (let* ((a (or (process-get client 'laravel-app) target-app))
-                                 (res (condition-case err
-                                          (if laravel-server-dispatcher
-                                              (funcall laravel-server-dispatcher a req)
-                                            (laravel-response-text "No dispatcher configured" 500))
-                                        (error
-                                         (laravel-response-text
-                                          (format "Internal Server Error: %S" err) 500))))
-                                 (wire (laravel-format-http-response res)))
-                            (when (process-live-p client)
-                              (process-send-string client wire)
-                              (delete-process client)))))))))
+                      (if (process-get client 'laravel-ws-active)
+                          (when laravel-ws-frame-hook
+                            (funcall laravel-ws-frame-hook client chunk))
+                        (let ((buf (concat (or (process-get client 'laravel-buffer) "") chunk)))
+                          (process-put client 'laravel-buffer buf)
+                          (when-let* ((req (laravel-parse-http-request
+                                            buf
+                                            (format "%s" (or (process-contact client :remote) "127.0.0.1")))))
+                            (let ((a (or (process-get client 'laravel-app) target-app))
+                                  (upgrade (downcase (or (laravel-request-header "upgrade" "" req) ""))))
+                              (if (and laravel-ws-upgrade-hook (string= upgrade "websocket"))
+                                  (let* ((sep (string-match "\r\n\r\n" buf))
+                                         (leftover (if sep (substring buf (+ sep 4)) "")))
+                                    (process-put client 'laravel-buffer "")
+                                    (funcall laravel-ws-upgrade-hook client a req leftover))
+                                (let* ((res (condition-case err
+                                                (if laravel-server-dispatcher
+                                                    (funcall laravel-server-dispatcher a req)
+                                                  (laravel-response-text "No dispatcher configured" 500))
+                                              (error
+                                               (laravel-response-text
+                                                (format "Internal Server Error: %S" err) 500))))
+                                       (wire (laravel-format-http-response res)))
+                                  (when (process-live-p client)
+                                    (process-send-string client wire)
+                                    (delete-process client))))))))))))
       (setq laravel-server-process proc)
       (let ((actual-port (cadr (process-contact proc))))
         (laravel-log 'info "Laravel development server started on http://%s:%s" host actual-port)

@@ -89,6 +89,7 @@ Options:
                       (laravel-env "SESSION_DRIVER" "memory" app))))
     (setf (laravel-app-router app) (laravel-make-router))
     (setf (laravel-app-route-registrars app) (plist-get opts :routes))
+    (setf (laravel-app-channel-registrars app) (plist-get opts :channels))
     (setf (laravel-app-middleware-groups app)
           (or (plist-get opts :middleware)
               '((web laravel-session-middleware
@@ -128,9 +129,11 @@ Options:
                laravel--registered-factories)
       (maphash (lambda (k v) (puthash k v (laravel-app-queue-jobs app)))
                laravel--registered-jobs)
-      ;; Run route registrars
+      ;; Run route & channel registrars
       (dolist (reg (laravel-app-route-registrars app))
         (funcall reg))
+      (dolist (ch-reg (laravel-app-channel-registrars app))
+        (funcall ch-reg))
       ;; Register listeners
       (let ((listeners-opt (gethash :_listeners-opt (laravel-app-config app))))
         (cond

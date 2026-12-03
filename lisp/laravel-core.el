@@ -93,6 +93,10 @@
   (inertia-error-page "Error")
   (inertia-root-view "app")
   (inertia-version "1")
+  (channel-registrars nil)
+  (broadcast-channels nil)
+  (ws-subscribers (make-hash-table :test 'equal))
+  (ws-presence (make-hash-table :test 'equal))
   (fakes (make-hash-table :test 'eq))
   (booted nil))
 

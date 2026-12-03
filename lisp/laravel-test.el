@@ -353,5 +353,38 @@ OPTS supports:
     (when pred
       (should (cl-some (lambda (kv) (funcall pred (cdr kv))) entries)))))
 
+(defun laravel-fake-broadcasts (&optional app)
+  "Enable WebSocket broadcast faking on APP."
+  (puthash 'broadcasts t (laravel-app-fakes (laravel-app app))))
+
+(defun laravel-assert-broadcasted (channel event-name &optional pred app)
+  "Assert EVENT-NAME was broadcasted on CHANNEL (optionally matching PRED)."
+  (let* ((ch (if (symbolp channel) (symbol-name channel) channel))
+         (ev (if (symbolp event-name) (symbol-name event-name) event-name))
+         (recorded (gethash 'broadcasts (laravel-app-fakes (laravel-app app))))
+         (entries (and (listp recorded)
+                       (cl-remove-if-not
+                        (lambda (item)
+                          (and (equal (plist-get item :channel) ch)
+                               (equal (plist-get item :event) ev)))
+                        recorded))))
+    (should entries)
+    (when pred
+      (should (cl-some (lambda (item) (funcall pred (plist-get item :data))) entries)))))
+
+(defun laravel-fake-storage (&optional app)
+  "Redirect storage disks on APP to a temporary isolated directory."
+  (let ((dir (make-temp-file "laravel-storage-" t)))
+    (puthash 'storage dir (laravel-app-fakes (laravel-app app)))
+    dir))
+
+(defun laravel-assert-storage-exists (rel-path &optional disk app)
+  "Assert REL-PATH exists on storage DISK for APP."
+  (should (laravel-storage-exists-p rel-path disk app)))
+
+(defun laravel-assert-storage-missing (rel-path &optional disk app)
+  "Assert REL-PATH does not exist on storage DISK for APP."
+  (should-not (laravel-storage-exists-p rel-path disk app)))
+
 (provide 'laravel-test)
 ;;; laravel-test.el ends here
