@@ -367,6 +367,16 @@ Supports 3-arg (=) and 4-arg `(laravel-where qb col op val)' forms."
                       (car where-pair))))
     (laravel-db-execute sql (cdr where-pair))))
 
+(defun laravel-increment (qb col &optional amount)
+  "Atomically increment COL by AMOUNT (default 1) on rows matching QB."
+  (let* ((c (laravel--quote-ident col))
+         (delta (or amount 1))
+         (where-pair (laravel--compile-wheres (laravel--effective-wheres qb)))
+         (sql (concat (format "UPDATE %s SET %s = COALESCE(%s, 0) + ?"
+                              (laravel-query-builder-table qb) c c)
+                      (car where-pair))))
+    (laravel-db-execute sql (cons delta (cdr where-pair)))))
+
 ;;; Schema Builder
 
 (cl-defstruct (laravel-blueprint
