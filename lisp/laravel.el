@@ -94,7 +94,7 @@ Options:
               '((web laravel-session-middleware
                      laravel-csrf-middleware
                      laravel-inertia-middleware)
-                (api))))
+                (api laravel-cors-middleware))))
     (let ((migs (plist-get opts :migrations)))
       (setf (laravel-app-migrations app)
             (if (functionp migs) (funcall migs) migs)))
