@@ -362,11 +362,59 @@
       (setq parts (append parts (list "HttpOnly"))))
     (string-join parts "; ")))
 
+(defconst laravel--mime-types
+  '(("html" . "text/html; charset=utf-8")
+    ("htm"  . "text/html; charset=utf-8")
+    ("css"  . "text/css; charset=utf-8")
+    ("js"   . "application/javascript; charset=utf-8")
+    ("mjs"  . "application/javascript; charset=utf-8")
+    ("json" . "application/json; charset=utf-8")
+    ("svg"  . "image/svg+xml")
+    ("png"  . "image/png")
+    ("jpg"  . "image/jpeg")
+    ("jpeg" . "image/jpeg")
+    ("webp" . "image/webp")
+    ("ico"  . "image/x-icon")
+    ("txt"  . "text/plain; charset=utf-8")
+    ("woff2" . "font/woff2"))
+  "MIME type mapping by file extension.")
+
+(defun laravel-serve-static (req &optional public-dir)
+  "Serve a static file from PUBLIC-DIR for GET/HEAD REQ, or return nil."
+  (when (memq (laravel-request-method req) '(GET HEAD))
+    (let* ((dir (file-name-as-directory
+                 (expand-file-name (or public-dir (laravel-path "public")))))
+           (rel (string-remove-prefix "/" (laravel-request-path req))))
+      (when (and (not (string-empty-p rel))
+                 (not (string-match-p "\\.\\." rel))
+                 (file-directory-p dir))
+        (let* ((candidate (expand-file-name rel dir))
+               (real-dir (file-truename dir))
+               (real-file (and (file-regular-p candidate) (file-truename candidate))))
+          (when (and real-file
+                     (file-readable-p real-file)
+                     (file-in-directory-p real-file real-dir))
+            (let* ((ext (downcase (or (file-name-extension real-file) "")))
+                   (mime (or (cdr (assoc ext laravel--mime-types))
+                             "application/octet-stream"))
+                   (bytes (with-temp-buffer
+                            (set-buffer-multibyte nil)
+                            (insert-file-contents-literally real-file)
+                            (buffer-string))))
+              (laravel-make-response
+               :status 200
+               :headers `(("Content-Type" . ,mime)
+                          ("Cache-Control" . "public, max-age=3600"))
+               :body bytes))))))))
+
 (defun laravel-format-http-response (res)
   "Serialize `laravel-response' RES into a raw HTTP/1.1 unibyte wire string."
   (let* ((status (laravel-response-status res))
          (reason (or (cdr (assq status laravel--http-status-reasons)) "OK"))
-         (body-bytes (encode-coding-string (or (laravel-response-body res) "") 'utf-8))
+         (raw-body (or (laravel-response-body res) ""))
+         (body-bytes (if (multibyte-string-p raw-body)
+                         (encode-coding-string raw-body 'utf-8)
+                       raw-body))
          (headers (cl-remove-if (lambda (kv)
                                   (member (downcase (car kv)) '("content-length" "connection")))
                                 (laravel-response-headers res)))
@@ -383,7 +431,7 @@
       (concat head body-bytes))))
 
 (defun laravel-parse-http-request (raw-bytes &optional remote-addr)
-  "Parse RAW-BYTES HTTP/1.1 message into `(REQUEST . CONSUMED-P)' or nil if incomplete."
+  "Parse RAW-BYTES HTTP/1.1 message into `laravel-request', or nil if incomplete."
   (let ((sep (string-match "\r\n\r\n" raw-bytes)))
     (when sep
       (let* ((head-str (substring raw-bytes 0 sep))
@@ -421,7 +469,7 @@
   "Active HTTP server network process.")
 
 (defvar laravel-server-dispatcher nil
-  "Function `(fn app req)' invoked by the HTTP server to produce a `laravel-response'.")
+  "Function `(fn app req)' called by server to produce `laravel-response'.")
 
 (defun laravel-stop-server ()
   "Stop the running `laravel-server-process' if active."

@@ -158,12 +158,13 @@ Options:
                                        (laravel-request-method req)
                                        (laravel-request-path req))))
     (if (null matched)
-        (let ((fallback (laravel-router-fallback router)))
-          (if fallback
-              (laravel-coerce-response (funcall fallback req))
-            (laravel-abort 404 (format "Route not found: %s %s"
-                                       (laravel-request-method req)
-                                       (laravel-request-path req)))))
+        (or (laravel-serve-static req)
+            (let ((fallback (laravel-router-fallback router)))
+              (if fallback
+                  (laravel-coerce-response (funcall fallback req))
+                (laravel-abort 404 (format "Route not found: %s %s"
+                                           (laravel-request-method req)
+                                           (laravel-request-path req))))))
       (let* ((route (car matched))
              (params (cdr matched))
              (group (laravel-route-group route))

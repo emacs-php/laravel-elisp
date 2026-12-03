@@ -88,5 +88,31 @@
                  (thread-first (laravel-test-get-json "/posts/99999")
                                (laravel-assert-not-found)))
 
+(laravel-deftest static-files-and-cors-and-rate-limiting ()
+  ;; Static file in public/
+  (thread-first (laravel-test-get "/robots.txt")
+                (laravel-assert-ok)
+                (laravel-assert-see "User-agent: *"))
+  ;; Traversal attempt returns 404
+  (thread-first (laravel-test-get "/../bootstrap/app.el")
+                (laravel-assert-not-found))
+  ;; API includes CORS headers
+  (let ((res (laravel-test-get-json "/api/version")))
+    (laravel-assert-ok res)
+    (should (equal (cdr (assoc "Access-Control-Allow-Origin" (laravel-response-headers res)))
+                   "*")))
+  ;; Rate limiting middleware with time-travel recovery
+  (let ((app (laravel-configure :env "testing")))
+    (laravel-with-app app
+      (laravel-routes :api
+        (GET "/limited" (lambda (_req) (laravel-response-json '(:ok t)))
+             :middleware (list (laravel-throttle 2 60))))
+      (let ((client (laravel-test-new-client app nil)))
+        (thread-first (laravel-test-get-json "/api/limited" client) (laravel-assert-ok))
+        (thread-first (laravel-test-get-json "/api/limited" client) (laravel-assert-ok))
+        (thread-first (laravel-test-get-json "/api/limited" client) (laravel-assert-status 429))
+        (laravel-travel 61
+          (thread-first (laravel-test-get-json "/api/limited" client) (laravel-assert-ok)))))))
+
 (provide 'feature-test)
 ;;; feature-test.el ends here
