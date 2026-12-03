@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+APP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+FW_LISP="$(cd "$APP_DIR/../../lisp" && pwd)"
+
+exec emacs --batch -Q \
+  -L "$FW_LISP" \
+  -l "$APP_DIR/bootstrap/app.el" \
+  --eval "(let ((app (todo-app-create))) (when (member (car (if (equal (car command-line-args-left) \"--\") (cdr command-line-args-left) command-line-args-left)) '(\"serve\")) (laravel-migrate app) (dolist (s (laravel-app-seeders app)) (funcall s app))) (laravel-cli-main app command-line-args-left))" \
+  -- "$@"
