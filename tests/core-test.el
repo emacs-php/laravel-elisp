@@ -168,5 +168,36 @@
     (let ((upserted (laravel-model-update-or-create 'note '(:slug "emacs-note") '(:title "Updated Note"))))
       (should (equal (plist-get upserted :title) "Updated Note")))))
 
+(laravel-deftest test-extended-validation-rules ()
+  (laravel-factory 'user :state '(:email "taken@example.com"))
+  (let ((ok (laravel-validate
+             '(:site "https://laravel.com"
+               :id "550e8400-e29b-41d4-a716-446655440000"
+               :code "emacs_php-1"
+               :email "fresh@example.com"
+               :user_id 1
+               :pw "secret123"
+               :pw2 "secret123"
+               :alt "different")
+             '((site :required :url)
+               (id :required :uuid)
+               (code :required :alpha-dash)
+               (email :required :email (:unique users email))
+               (user_id :required :integer (:exists users id))
+               (pw :required)
+               (pw2 :required (:same pw))
+               (alt :required (:different pw))))))
+    (should (equal (plist-get ok :site) "https://laravel.com")))
+  (let ((err (should-error
+              (laravel-validate
+               '(:site "not-a-url" :email "taken@example.com" :user_id 999)
+               '((site :url)
+                 (email (:unique users email))
+                 (user_id (:exists users id))))
+              :type 'laravel-validation-error)))
+    (should (assoc "site" (nth 2 err)))
+    (should (assoc "email" (nth 2 err)))
+    (should (assoc "user_id" (nth 2 err)))))
+
 (provide 'core-test)
 ;;; core-test.el ends here
